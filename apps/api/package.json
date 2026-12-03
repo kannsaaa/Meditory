@@ -1,0 +1,43 @@
+{
+  "name": "api",
+  "version": "1.0.0",
+  "private": true,
+  "bin": {
+    "infra": "bin/infra.js"
+  },
+  "scripts": {
+    "dev": "tsx watch src/local-server.ts",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "cdk": "cdk",
+    "cdk:synth": "cdk synth",
+    "cdk:deploy": "cdk deploy",
+    "seed": "tsx src/seeds/seed-data.ts",
+    "clean:db": "tsx src/seeds/clean-db.ts",
+    "inspect": "tsx src/inspect-db.ts",
+    "test": "tsx src/test-handlers.ts",
+    "test:handlers": "tsx src/test-handlers.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-cloudwatch": "^3.577.0",
+    "@aws-sdk/client-dynamodb": "^3.577.0",
+    "@aws-sdk/lib-dynamodb": "^3.577.0",
+    "@meditory/shared": "workspace:*",
+    "aws-cdk-lib": "^2.140.0",
+    "bcryptjs": "^2.4.3",
+    "constructs": "^10.3.0",
+    "jsonwebtoken": "^9.0.2",
+    "nodemailer": "^10.0.10"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "^8.10.138",
+    "@types/bcryptjs": "^2.4.6",
+    "@types/jsonwebtoken": "^9.0.6",
+    "@types/node": "^20.12.12",
+    "@types/nodemailer": "^8.0.2",
+    "aws-cdk": "^2.140.0",
+    "esbuild": "^0.21.3",
+    "tsx": "^4.10.5",
+    "typescript": "^5.4.5"
+  }
+}
