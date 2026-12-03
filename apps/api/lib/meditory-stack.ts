@@ -5,6 +5,10 @@ import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as nodejs from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
+import {
+  HttpLambdaAuthorizer,
+  HttpLambdaResponseType,
+} from 'aws-cdk-lib/aws-apigatewayv2-authorizers';
 import { HttpLambdaIntegration } from 'aws-cdk-lib/aws-apigatewayv2-integrations';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import { TABLE_NAMES, INDEX_NAMES } from '@meditory/shared';
@@ -22,6 +26,7 @@ export class MeditoryStack extends cdk.Stack {
       tableName: TABLE_NAMES.FACILITIES,
       partitionKey: { name: 'id', type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      pointInTimeRecovery: true,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
@@ -30,6 +35,7 @@ export class MeditoryStack extends cdk.Stack {
       tableName: TABLE_NAMES.WORKERS,
       partitionKey: { name: 'email', type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      pointInTimeRecovery: true,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
@@ -39,6 +45,7 @@ export class MeditoryStack extends cdk.Stack {
       partitionKey: { name: 'facilityId', type: dynamodb.AttributeType.STRING },
       sortKey: { name: 'drugId', type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      pointInTimeRecovery: true,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
@@ -56,6 +63,7 @@ export class MeditoryStack extends cdk.Stack {
       partitionKey: { name: 'facilityId', type: dynamodb.AttributeType.STRING },
       sortKey: { name: 'timestamp', type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      pointInTimeRecovery: true,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
@@ -64,6 +72,7 @@ export class MeditoryStack extends cdk.Stack {
       tableName: TABLE_NAMES.REQUISITIONS,
       partitionKey: { name: 'id', type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      pointInTimeRecovery: true,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
@@ -90,7 +99,12 @@ export class MeditoryStack extends cdk.Stack {
       memorySize: 256,
       environment: {
         NODE_ENV: 'production',
-        JWT_SECRET: process.env.JWT_SECRET || 'meditory_production_secret_key_bharat_2026',
+        JWT_SECRET: process.env.JWT_SECRET || '',
+        APP_URL: process.env.APP_URL || '',
+        SMTP_HOST: process.env.SMTP_HOST || '',
+        SMTP_PORT: process.env.SMTP_PORT || '587',
+        SMTP_USER: process.env.SMTP_USER || '',
+        SMTP_PASS: process.env.SMTP_PASS || '',
         TABLE_FACILITIES: facilitiesTable.tableName,
         TABLE_WORKERS: workersTable.tableName,
         TABLE_INVENTORY: inventoryTable.tableName,
@@ -111,12 +125,34 @@ export class MeditoryStack extends cdk.Stack {
     // 3. Serverless Lambda Handlers (Business Logic)
     // =========================================================================
 
+    // 3.0 Public Health Probe & Lambda Authorizer
+    const healthFn = new nodejs.NodejsFunction(this, 'HealthHandler', {
+      ...commonLambdaProps,
+      entry: path.join(handlersDir, 'health.ts'),
+      handler: 'healthHandler',
+      description: 'Meditory Public Health Check endpoint',
+    });
+
+    const authorizerFn = new nodejs.NodejsFunction(this, 'LambdaAuthorizer', {
+      ...commonLambdaProps,
+      entry: path.join(__dirname, '../src/authorizer/index.ts'),
+      handler: 'handler',
+      description: 'Meditory JWT Bearer & HttpOnly Cookie Lambda Authorizer',
+    });
+
     // 3.1 Authentication Handlers
     const authFn = new nodejs.NodejsFunction(this, 'AuthHandler', {
       ...commonLambdaProps,
       entry: path.join(handlersDir, 'auth.ts'),
       handler: 'loginHandler',
-      description: 'Meditory Staff Login and Logout handler',
+      description: 'Meditory Staff Login handler',
+    });
+
+    const logoutFn = new nodejs.NodejsFunction(this, 'LogoutHandler', {
+      ...commonLambdaProps,
+      entry: path.join(handlersDir, 'auth.ts'),
+      handler: 'logoutHandler',
+      description: 'Meditory Staff Logout cookie-clear handler',
     });
 
     const meFn = new nodejs.NodejsFunction(this, 'MeHandler', {
@@ -174,11 +210,39 @@ export class MeditoryStack extends cdk.Stack {
     });
 
     // 3.7 Inter-Clinic Requisition Handlers (Two-Way Handshake)
-    const requisitionFn = new nodejs.NodejsFunction(this, 'RequisitionHandler', {
+    const createRequisitionFn = new nodejs.NodejsFunction(this, 'CreateRequisitionHandler', {
       ...commonLambdaProps,
       entry: path.join(handlersDir, 'requisitions.ts'),
       handler: 'createRequisitionHandler',
-      description: 'Meditory Inter-Clinic Requisitions and Handshake Dispensing',
+      description: 'Meditory Create Inter-Clinic Requisition handler',
+    });
+
+    const listRequisitionsFn = new nodejs.NodejsFunction(this, 'ListRequisitionsHandler', {
+      ...commonLambdaProps,
+      entry: path.join(handlersDir, 'requisitions.ts'),
+      handler: 'getRequisitionsHandler',
+      description: 'Meditory List Incoming & Outgoing Requisitions handler',
+    });
+
+    const respondRequisitionFn = new nodejs.NodejsFunction(this, 'RespondRequisitionHandler', {
+      ...commonLambdaProps,
+      entry: path.join(handlersDir, 'requisitions.ts'),
+      handler: 'respondRequisitionHandler',
+      description: 'Meditory Approve or Reject Inter-Clinic Requisition handler',
+    });
+
+    const handshakeDispenseFn = new nodejs.NodejsFunction(this, 'HandshakeDispenseHandler', {
+      ...commonLambdaProps,
+      entry: path.join(handlersDir, 'requisitions.ts'),
+      handler: 'handshakeDispenseHandler',
+      description: 'Meditory Handshake PIN Verified Dispatch handler',
+    });
+
+    const confirmIntakeFn = new nodejs.NodejsFunction(this, 'ConfirmIntakeHandler', {
+      ...commonLambdaProps,
+      entry: path.join(handlersDir, 'requisitions.ts'),
+      handler: 'confirmIntakeHandler',
+      description: 'Meditory Confirm Inter-Clinic Delivery Intake handler',
     });
 
     // 3.8 Clinic Doctors Directory Handler
@@ -197,12 +261,33 @@ export class MeditoryStack extends cdk.Stack {
       description: 'Meditory Offline Batch Sync Handler',
     });
 
-    // 3.10 Clinic Registration & Admin Approval Handler
-    const registrationFn = new nodejs.NodejsFunction(this, 'RegistrationHandler', {
+    // 3.10 Clinic Registration & Admin Approval Handlers
+    const registerFacilityFn = new nodejs.NodejsFunction(this, 'RegisterFacilityHandler', {
       ...commonLambdaProps,
       entry: path.join(handlersDir, 'registration.ts'),
       handler: 'registerFacilityHandler',
-      description: 'Meditory Clinic Registration and District Admin Approvals',
+      description: 'Meditory Public Clinic Self-Registration handler',
+    });
+
+    const listRegistrationsFn = new nodejs.NodejsFunction(this, 'ListRegistrationsHandler', {
+      ...commonLambdaProps,
+      entry: path.join(handlersDir, 'registration.ts'),
+      handler: 'getPendingRegistrationsHandler',
+      description: 'Meditory District Admin List Registrations handler',
+    });
+
+    const approveRegistrationFn = new nodejs.NodejsFunction(this, 'ApproveRegistrationHandler', {
+      ...commonLambdaProps,
+      entry: path.join(handlersDir, 'registration.ts'),
+      handler: 'approveRegistrationHandler',
+      description: 'Meditory District Admin Approve & Provision Clinic handler',
+    });
+
+    const rejectRegistrationFn = new nodejs.NodejsFunction(this, 'RejectRegistrationHandler', {
+      ...commonLambdaProps,
+      entry: path.join(handlersDir, 'registration.ts'),
+      handler: 'rejectRegistrationHandler',
+      description: 'Meditory District Admin Reject Clinic Application handler',
     });
 
     // =========================================================================
@@ -211,16 +296,16 @@ export class MeditoryStack extends cdk.Stack {
     workersTable.grantReadData(authFn);
     facilitiesTable.grantReadData(authFn);
 
-    workersTable.grantReadData(meFn);
+    facilitiesTable.grantReadData(meFn);
 
     inventoryTable.grantReadData(inventoryFn);
     facilitiesTable.grantReadData(inventoryFn);
 
     inventoryTable.grantReadWriteData(dispenseFn);
-    auditLogsTable.grantWriteData(dispenseFn);
+    auditLogsTable.grantReadWriteData(dispenseFn);
 
     inventoryTable.grantReadWriteData(restockFn);
-    auditLogsTable.grantWriteData(restockFn);
+    auditLogsTable.grantReadWriteData(restockFn);
 
     inventoryTable.grantReadData(locatorFn);
     facilitiesTable.grantReadData(locatorFn);
@@ -230,10 +315,22 @@ export class MeditoryStack extends cdk.Stack {
     inventoryTable.grantReadData(auditFn);
     auditLogsTable.grantReadData(auditVerifyFn);
 
-    requisitionsTable.grantReadWriteData(requisitionFn);
-    inventoryTable.grantReadWriteData(requisitionFn);
-    auditLogsTable.grantWriteData(requisitionFn);
-    facilitiesTable.grantReadData(requisitionFn);
+    requisitionsTable.grantReadWriteData(createRequisitionFn);
+    inventoryTable.grantReadData(createRequisitionFn);
+    facilitiesTable.grantReadData(createRequisitionFn);
+
+    requisitionsTable.grantReadData(listRequisitionsFn);
+
+    requisitionsTable.grantReadWriteData(respondRequisitionFn);
+    inventoryTable.grantReadData(respondRequisitionFn);
+
+    requisitionsTable.grantReadWriteData(handshakeDispenseFn);
+    inventoryTable.grantReadWriteData(handshakeDispenseFn);
+    auditLogsTable.grantReadWriteData(handshakeDispenseFn);
+
+    requisitionsTable.grantReadWriteData(confirmIntakeFn);
+    inventoryTable.grantReadWriteData(confirmIntakeFn);
+    auditLogsTable.grantReadWriteData(confirmIntakeFn);
 
     facilitiesTable.grantReadData(doctorsFn);
     workersTable.grantReadData(doctorsFn);
@@ -241,13 +338,26 @@ export class MeditoryStack extends cdk.Stack {
     inventoryTable.grantReadWriteData(syncFn);
     auditLogsTable.grantReadWriteData(syncFn);
 
-    facilitiesTable.grantReadWriteData(registrationFn);
-    workersTable.grantReadWriteData(registrationFn);
-    inventoryTable.grantReadWriteData(registrationFn);
+    facilitiesTable.grantReadWriteData(registerFacilityFn);
+    workersTable.grantReadWriteData(registerFacilityFn);
+
+    facilitiesTable.grantReadData(listRegistrationsFn);
+
+    facilitiesTable.grantReadWriteData(approveRegistrationFn);
+    workersTable.grantReadWriteData(approveRegistrationFn);
+    inventoryTable.grantReadWriteData(approveRegistrationFn);
+
+    facilitiesTable.grantReadWriteData(rejectRegistrationFn);
 
     // =========================================================================
-    // 5. Amazon API Gateway HTTP API (v2) with CORS & Cookie Support
+    // 5. Amazon API Gateway HTTP API (v2) with Lambda Authorizer & CORS
     // =========================================================================
+    const httpAuthorizer = new HttpLambdaAuthorizer('MeditoryAuthorizer', authorizerFn, {
+      responseTypes: [HttpLambdaResponseType.SIMPLE],
+      identitySource: [],
+      resultsCacheTtl: cdk.Duration.seconds(0),
+    });
+
     const httpApi = new apigwv2.HttpApi(this, 'MeditoryHttpApi', {
       apiName: 'Meditory-API',
       description: 'Meditory Clinic-to-Clinic Serverless HTTP API',
@@ -258,6 +368,7 @@ export class MeditoryStack extends cdk.Stack {
           'http://localhost:3005',
           'https://*.vercel.app',
           'https://*.amplifyapp.com',
+          ...(process.env.APP_URL ? [process.env.APP_URL] : []),
         ],
         allowMethods: [
           apigwv2.CorsHttpMethod.GET,
@@ -272,7 +383,9 @@ export class MeditoryStack extends cdk.Stack {
     });
 
     // Integrations
+    const healthIntegration = new HttpLambdaIntegration('HealthIntegration', healthFn);
     const authIntegration = new HttpLambdaIntegration('AuthIntegration', authFn);
+    const logoutIntegration = new HttpLambdaIntegration('LogoutIntegration', logoutFn);
     const meIntegration = new HttpLambdaIntegration('MeIntegration', meFn);
     const inventoryIntegration = new HttpLambdaIntegration('InventoryIntegration', inventoryFn);
     const dispenseIntegration = new HttpLambdaIntegration('DispenseIntegration', dispenseFn);
@@ -280,16 +393,33 @@ export class MeditoryStack extends cdk.Stack {
     const locatorIntegration = new HttpLambdaIntegration('LocatorIntegration', locatorFn);
     const auditIntegration = new HttpLambdaIntegration('AuditIntegration', auditFn);
     const auditVerifyIntegration = new HttpLambdaIntegration('AuditVerifyIntegration', auditVerifyFn);
-    const requisitionIntegration = new HttpLambdaIntegration('RequisitionIntegration', requisitionFn);
+    const createRequisitionIntegration = new HttpLambdaIntegration('CreateRequisitionIntegration', createRequisitionFn);
+    const listRequisitionsIntegration = new HttpLambdaIntegration('ListRequisitionsIntegration', listRequisitionsFn);
+    const respondRequisitionIntegration = new HttpLambdaIntegration('RespondRequisitionIntegration', respondRequisitionFn);
+    const handshakeDispenseIntegration = new HttpLambdaIntegration('HandshakeDispenseIntegration', handshakeDispenseFn);
+    const confirmIntakeIntegration = new HttpLambdaIntegration('ConfirmIntakeIntegration', confirmIntakeFn);
     const doctorsIntegration = new HttpLambdaIntegration('DoctorsIntegration', doctorsFn);
     const syncIntegration = new HttpLambdaIntegration('SyncIntegration', syncFn);
-    const registrationIntegration = new HttpLambdaIntegration('RegistrationIntegration', registrationFn);
+    const registerFacilityIntegration = new HttpLambdaIntegration('RegisterFacilityIntegration', registerFacilityFn);
+    const listRegistrationsIntegration = new HttpLambdaIntegration('ListRegistrationsIntegration', listRegistrationsFn);
+    const approveRegistrationIntegration = new HttpLambdaIntegration('ApproveRegistrationIntegration', approveRegistrationFn);
+    const rejectRegistrationIntegration = new HttpLambdaIntegration('RejectRegistrationIntegration', rejectRegistrationFn);
 
     // Route Definitions (supporting both standard and /api prefix paths)
-    const routeMappings = [
-      { path: '/auth/login', method: apigwv2.HttpMethod.POST, integration: authIntegration },
+    const routeMappings: Array<{
+      path: string;
+      method: apigwv2.HttpMethod;
+      integration: HttpLambdaIntegration;
+      isPublic?: boolean;
+    }> = [
+      // Public endpoints
+      { path: '/health', method: apigwv2.HttpMethod.GET, integration: healthIntegration, isPublic: true },
+      { path: '/auth/login', method: apigwv2.HttpMethod.POST, integration: authIntegration, isPublic: true },
+      { path: '/facilities/register', method: apigwv2.HttpMethod.POST, integration: registerFacilityIntegration, isPublic: true },
+
+      // Protected endpoints (guarded by Lambda Authorizer)
       { path: '/auth/me', method: apigwv2.HttpMethod.GET, integration: meIntegration },
-      { path: '/auth/logout', method: apigwv2.HttpMethod.POST, integration: authIntegration },
+      { path: '/auth/logout', method: apigwv2.HttpMethod.POST, integration: logoutIntegration },
       { path: '/clinic/inventory', method: apigwv2.HttpMethod.GET, integration: inventoryIntegration },
       { path: '/clinic/dispense', method: apigwv2.HttpMethod.POST, integration: dispenseIntegration },
       { path: '/clinic/restock', method: apigwv2.HttpMethod.POST, integration: restockIntegration },
@@ -298,28 +428,29 @@ export class MeditoryStack extends cdk.Stack {
       { path: '/clinic/doctors', method: apigwv2.HttpMethod.GET, integration: doctorsIntegration },
       { path: '/clinic/sync-batch', method: apigwv2.HttpMethod.POST, integration: syncIntegration },
       { path: '/network/stock-locator', method: apigwv2.HttpMethod.GET, integration: locatorIntegration },
-      { path: '/requisitions/request', method: apigwv2.HttpMethod.POST, integration: requisitionIntegration },
-      { path: '/requisitions', method: apigwv2.HttpMethod.GET, integration: requisitionIntegration },
-      { path: '/requisitions/respond', method: apigwv2.HttpMethod.POST, integration: requisitionIntegration },
-      { path: '/requisitions/handshake-dispense', method: apigwv2.HttpMethod.POST, integration: requisitionIntegration },
-      { path: '/requisitions/confirm-intake', method: apigwv2.HttpMethod.POST, integration: requisitionIntegration },
-      { path: '/facilities/register', method: apigwv2.HttpMethod.POST, integration: registrationIntegration },
-      { path: '/admin/registrations', method: apigwv2.HttpMethod.GET, integration: registrationIntegration },
-      { path: '/admin/registrations/approve', method: apigwv2.HttpMethod.POST, integration: registrationIntegration },
-      { path: '/admin/registrations/reject', method: apigwv2.HttpMethod.POST, integration: registrationIntegration },
+      { path: '/requisitions/request', method: apigwv2.HttpMethod.POST, integration: createRequisitionIntegration },
+      { path: '/requisitions', method: apigwv2.HttpMethod.GET, integration: listRequisitionsIntegration },
+      { path: '/requisitions/respond', method: apigwv2.HttpMethod.POST, integration: respondRequisitionIntegration },
+      { path: '/requisitions/handshake-dispense', method: apigwv2.HttpMethod.POST, integration: handshakeDispenseIntegration },
+      { path: '/requisitions/confirm-intake', method: apigwv2.HttpMethod.POST, integration: confirmIntakeIntegration },
+      { path: '/admin/registrations', method: apigwv2.HttpMethod.GET, integration: listRegistrationsIntegration },
+      { path: '/admin/registrations/approve', method: apigwv2.HttpMethod.POST, integration: approveRegistrationIntegration },
+      { path: '/admin/registrations/reject', method: apigwv2.HttpMethod.POST, integration: rejectRegistrationIntegration },
     ];
 
-
     for (const r of routeMappings) {
+      const routeAuth = r.isPublic ? undefined : httpAuthorizer;
       httpApi.addRoutes({
         path: r.path,
         methods: [r.method],
         integration: r.integration,
+        authorizer: routeAuth,
       });
       httpApi.addRoutes({
         path: `/api${r.path}`,
         methods: [r.method],
         integration: r.integration,
+        authorizer: routeAuth,
       });
     }
 

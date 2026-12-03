@@ -3,8 +3,14 @@ import bcrypt from 'bcryptjs';
 import { GetCommand } from '@aws-sdk/lib-dynamodb';
 import { TABLE_NAMES, LoginRequest, LoginResponse, Facility, FacilityWorker } from '@meditory/shared';
 import { docClient } from '../shared/ddb.js';
-import { signToken, buildCookieHeader, buildClearCookieHeader } from '../shared/auth-utils.js';
+import {
+  signToken,
+  buildCookieHeader,
+  buildClearCookieHeader,
+  isSecureTransport,
+} from '../shared/auth-utils.js';
 import { getAuthenticatedSession } from '../authorizer/index.js';
+import { enforceRateLimit } from '../shared/rate-limiter.js';
 import { successResponse, badRequest, unauthorized, notFound } from '../shared/response.js';
 
 /**
@@ -12,6 +18,15 @@ import { successResponse, badRequest, unauthorized, notFound } from '../shared/r
  * Authenticates clinic worker and sets httpOnly session cookie
  */
 export async function loginHandler(event: APIGatewayProxyEventV2) {
+  const rateLimited = enforceRateLimit(event, {
+    routeKey: '/auth/login',
+    windowMs: 60_000,
+    maxRequests: 15,
+  });
+  if (rateLimited) {
+    return rateLimited;
+  }
+
   if (!event.body) {
     return badRequest('Request body is required.');
   }
@@ -108,7 +123,8 @@ export async function loginHandler(event: APIGatewayProxyEventV2) {
     facility,
   };
 
-  const cookieHeader = buildCookieHeader(token, cookieMaxAge);
+  const isHttps = isSecureTransport(event.headers);
+  const cookieHeader = buildCookieHeader(token, cookieMaxAge, isHttps);
 
   return successResponse(responseBody, 200, {
     'Set-Cookie': cookieHeader,
@@ -148,8 +164,9 @@ export async function meHandler(event: APIGatewayProxyEventV2) {
  * POST /auth/logout
  * Clears the session cookie
  */
-export async function logoutHandler() {
-  const clearCookie = buildClearCookieHeader();
+export async function logoutHandler(event?: APIGatewayProxyEventV2) {
+  const isHttps = isSecureTransport(event?.headers);
+  const clearCookie = buildClearCookieHeader(isHttps);
   return successResponse(
     { message: 'Logged out successfully.' },
     200,

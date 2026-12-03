@@ -2,8 +2,36 @@ import http from 'http';
 import { URL } from 'url';
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3005;
-const BACKEND_API = process.env.BACKEND_API_URL || 'http://localhost:3001';
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
+function resolveRequiredUrl(envName: string, devFallback: string): string {
+  const configured = process.env[envName]?.trim();
+  if (configured) return configured.replace(/\/+$/, '');
+  if (IS_PRODUCTION) {
+    throw new Error(`[Security Fatal] ${envName} environment variable must be set when NODE_ENV=production.`);
+  }
+  return devFallback;
+}
+
+const BACKEND_API = resolveRequiredUrl('BACKEND_API_URL', 'http://localhost:3001');
+const APP_URL = resolveRequiredUrl('APP_URL', 'http://localhost:3000');
 const ADMIN_COOKIE_NAME = 'meditory_admin_session';
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getAdminCookieSecurityAttrs(req: http.IncomingMessage): string {
+  const proto = req.headers['x-forwarded-proto'];
+  const firstProto = (Array.isArray(proto) ? proto[0] : proto)?.split(',')[0]?.trim().toLowerCase();
+  const isSecure = IS_PRODUCTION || firstProto === 'https';
+  return isSecure ? 'Secure; HttpOnly; SameSite=Strict' : 'HttpOnly; SameSite=Lax';
+}
 
 /**
  * Extracts the admin JWT token from incoming request headers or cookies.
@@ -221,7 +249,7 @@ function renderAdminLoginHtml(errorMessage?: string): string {
       <p>Authorized access for District Civil Surgeons, Licensing Officers, and State Formulary Administrators.</p>
     </div>
 
-    <div id="alertBox" class="alert-error">${errorMessage || ''}</div>
+    <div id="alertBox" class="alert-error">${escapeHtml(errorMessage || '')}</div>
 
     <form id="loginForm" onsubmit="handleLogin(event)" style="display: flex; flex-direction: column; gap: 1.15rem;">
       <div class="form-group">
@@ -250,7 +278,7 @@ function renderAdminLoginHtml(errorMessage?: string): string {
   </div>
 
   <div class="footer-note">
-    Need dispensary workstation instead? <a href="http://localhost:3000/login">Open Clinic Terminal (:3000) ↗</a>
+    Need dispensary workstation instead? <a href="${escapeHtml(APP_URL)}/login">Open Clinic Terminal ↗</a>
   </div>
 
   <script>
@@ -305,6 +333,10 @@ function renderAdminLoginHtml(errorMessage?: string): string {
 function renderAdminDashboardHtml(adminName?: string, adminEmail?: string): string {
   const displayName = adminName || 'Dr. State Health Mission Admin';
   const displayEmail = adminEmail || 'admin@meditory.gov.in';
+  const safeDisplayName = escapeHtml(displayName);
+  const safeDisplayEmail = escapeHtml(displayEmail);
+  const safeJsAdminName = JSON.stringify(displayName).replace(/</g, '\\u003c');
+  const safeAppUrl = escapeHtml(APP_URL);
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -681,8 +713,8 @@ function renderAdminDashboardHtml(adminName?: string, adminEmail?: string): stri
       <div class="officer-badge">
         <span>👨‍⚕️</span>
         <div style="text-align: left;">
-          <div class="officer-name">${displayName}</div>
-          <div class="officer-role">${displayEmail} • DHA Officer</div>
+          <div class="officer-name">${safeDisplayName}</div>
+          <div class="officer-role">${safeDisplayEmail} • DHA Officer</div>
         </div>
       </div>
       <button onclick="loadRegistrations()" class="btn-action secondary">
@@ -691,7 +723,7 @@ function renderAdminDashboardHtml(adminName?: string, adminEmail?: string): stri
       <button onclick="signOutAdmin()" class="btn-signout" title="Sign out of District Health Authority console">
         Sign Out 🚪
       </button>
-      <a href="http://localhost:3000/login" target="_blank" class="btn-action">
+      <a href="${safeAppUrl}/login" target="_blank" class="btn-action">
         🏥 Dispensary Portal ↗
       </a>
     </div>
@@ -740,7 +772,7 @@ function renderAdminDashboardHtml(adminName?: string, adminEmail?: string): stri
       </div>
 
       <div style="font-size: 0.78rem; color: var(--text-muted);" id="lastRefreshed">
-        Auto-syncing with backend on :3001
+        Auto-syncing with Meditory API
       </div>
     </div>
 
@@ -755,6 +787,15 @@ function renderAdminDashboardHtml(adminName?: string, adminEmail?: string): stri
   <script>
     let allFacilities = [];
     let currentFilter = 'ALL';
+
+    function escapeHtml(value) {
+      return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
 
     function showToast(msg) {
       const toast = document.getElementById('toast');
@@ -788,7 +829,7 @@ function renderAdminDashboardHtml(adminName?: string, adminEmail?: string): stri
         renderCards();
       } catch (err) {
         document.getElementById('clinicsContainer').innerHTML =
-          '<div class="empty-state" style="color: #b91c1c;">Failed to connect to backend API on port 3001. Please ensure backend server is active.</div>';
+          '<div class="empty-state" style="color: #b91c1c;">Failed to connect to backend API service. Please verify API availability.</div>';
       }
     }
 
@@ -807,7 +848,7 @@ function renderAdminDashboardHtml(adminName?: string, adminEmail?: string): stri
       }
 
       if (!filtered.length) {
-        container.innerHTML = '<div class="empty-state">No clinic applications found matching filter "' + currentFilter + '".</div>';
+        container.innerHTML = '<div class="empty-state">No clinic applications found matching filter "' + escapeHtml(currentFilter) + '".</div>';
         return;
       }
 
@@ -816,16 +857,28 @@ function renderAdminDashboardHtml(adminName?: string, adminEmail?: string): stri
         const isApproved = f.approvalStatus === 'APPROVED';
         const statusClass = isPending ? 'pending' : (isApproved ? 'approved' : 'rejected');
         const statusLabel = isPending ? '⏳ PENDING REVIEW' : (isApproved ? '✅ LICENSED & APPROVED' : '❌ REJECTED');
+        const safeId = escapeHtml(f.id);
+        const safeName = escapeHtml(f.name);
+        const safeType = escapeHtml(f.type);
+        const safeCreatedAt = escapeHtml(new Date(f.createdAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }));
+        const safeDistrict = (f.taluka ? escapeHtml(f.taluka) + ', ' : '') + escapeHtml(f.districtName);
+        const safeDoctor = escapeHtml(f.leadDoctorName || 'Dr. Assigned In-Charge');
+        const safeEmail = escapeHtml(f.leadDoctorEmail || 'staff@phc.in');
+        const safePhone = escapeHtml(f.phone);
+        const safeAddress = escapeHtml(f.address || 'Civil Health Complex, Raigad');
+        const safeCoords = (Number.isFinite(Number(f.latitude)) ? Number(f.latitude).toFixed(4) : '—') + ', ' + (Number.isFinite(Number(f.longitude)) ? Number(f.longitude).toFixed(4) : '—');
+        const safeApprovedAt = escapeHtml(f.approvedAt ? new Date(f.approvedAt).toLocaleDateString() : 'Active');
+        const safeRejectionReason = escapeHtml(f.rejectionReason || 'Verification incomplete.');
 
         return \`
           <div class="clinic-card \${statusClass}">
             <div class="card-header">
               <div class="clinic-title-box">
                 <div style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.2rem;">
-                  <span style="font-size: 0.68rem; font-weight: 700; background: #f1f5f9; padding: 0.15rem 0.45rem; border-radius: 4px;">\${f.type}</span>
-                  <h3>\${f.name}</h3>
+                  <span style="font-size: 0.68rem; font-weight: 700; background: #f1f5f9; padding: 0.15rem 0.45rem; border-radius: 4px;">\${safeType}</span>
+                  <h3>\${safeName}</h3>
                 </div>
-                <span class="clinic-id">\${f.id} • Registered: \${new Date(f.createdAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+                <span class="clinic-id">\${safeId} • Registered: \${safeCreatedAt}</span>
               </div>
               <span class="status-badge \${statusClass}">\${statusLabel}</span>
             </div>
@@ -833,27 +886,27 @@ function renderAdminDashboardHtml(adminName?: string, adminEmail?: string): stri
             <div class="details-grid">
               <div class="detail-item">
                 <span class="detail-label">District & Taluka</span>
-                <span class="detail-val">\${f.taluka ? f.taluka + ', ' : ''}\${f.districtName}</span>
+                <span class="detail-val">\${safeDistrict}</span>
               </div>
               <div class="detail-item">
                 <span class="detail-label">Lead Medical Officer</span>
-                <span class="detail-val">\${f.leadDoctorName || 'Dr. Assigned In-Charge'}</span>
+                <span class="detail-val">\${safeDoctor}</span>
               </div>
               <div class="detail-item">
                 <span class="detail-label">Official Work Email</span>
-                <span class="detail-val" style="font-family: monospace;">\${f.leadDoctorEmail || 'staff@phc.in'}</span>
+                <span class="detail-val" style="font-family: monospace;">\${safeEmail}</span>
               </div>
               <div class="detail-item">
                 <span class="detail-label">Emergency Telephone</span>
-                <span class="detail-val">\${f.phone}</span>
+                <span class="detail-val">\${safePhone}</span>
               </div>
               <div class="detail-item">
                 <span class="detail-label">Physical Address</span>
-                <span class="detail-val">\${f.address || 'Civil Health Complex, Raigad'}</span>
+                <span class="detail-val">\${safeAddress}</span>
               </div>
               <div class="detail-item">
                 <span class="detail-label">GPS Coordinates</span>
-                <span class="detail-val" style="font-family: monospace;">\${f.latitude?.toFixed(4)}, \${f.longitude?.toFixed(4)}</span>
+                <span class="detail-val" style="font-family: monospace;">\${safeCoords}</span>
               </div>
             </div>
 
@@ -862,21 +915,21 @@ function renderAdminDashboardHtml(adminName?: string, adminEmail?: string): stri
                 <span style="font-size: 0.72rem; color: var(--text-muted); margin-right: auto;">
                   ⚡ Action will activate doctor login and seed starter Anti-Snake Venom, ARV & ORS stock
                 </span>
-                <button class="btn-reject" onclick="rejectClinic('\${f.id}', '\${f.name}')">
+                <button class="btn-reject" data-facility-id="\${safeId}" data-facility-name="\${safeName}" onclick="rejectClinic(this.dataset.facilityId, this.dataset.facilityName)">
                   Reject Application
                 </button>
-                <button class="btn-approve" onclick="approveClinic('\${f.id}', '\${f.name}')">
+                <button class="btn-approve" data-facility-id="\${safeId}" data-facility-name="\${safeName}" onclick="approveClinic(this.dataset.facilityId, this.dataset.facilityName)">
                   ✅ Approve & Grant Clinic License
                 </button>
               </div>
             \` : isApproved ? \`
               <div style="font-size: 0.72rem; color: #166534; font-weight: 600; display: flex; align-items: center; justify-content: space-between;">
                 <span>✓ Approved & Operational. Starter formulary seeded.</span>
-                <span style="color: var(--text-muted); font-size: 0.68rem;">Approved: \${f.approvedAt ? new Date(f.approvedAt).toLocaleDateString() : 'Active'}</span>
+                <span style="color: var(--text-muted); font-size: 0.68rem;">Approved: \${safeApprovedAt}</span>
               </div>
             \` : \`
               <div style="font-size: 0.72rem; color: #b91c1c; font-weight: 600;">
-                Application Rejected. Reason: \${f.rejectionReason || 'Verification incomplete.'}
+                Application Rejected. Reason: \${safeRejectionReason}
               </div>
             \`}
           </div>
@@ -896,7 +949,7 @@ function renderAdminDashboardHtml(adminName?: string, adminEmail?: string): stri
           body: JSON.stringify({
             facilityId,
             remarks: 'Verified by Raigad District Civil Surgeon',
-            approvedBy: '${displayName}'
+            approvedBy: ${safeJsAdminName}
           })
         });
         const data = await res.json();
@@ -923,7 +976,7 @@ function renderAdminDashboardHtml(adminName?: string, adminEmail?: string): stri
           body: JSON.stringify({
             facilityId,
             rejectionReason: reason,
-            rejectedBy: '${displayName}'
+            rejectedBy: ${safeJsAdminName}
           })
         });
         const data = await res.json();
@@ -977,7 +1030,9 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost:3005'}`);
 
   // CORS headers
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const corsOrigin = req.headers.origin && (!IS_PRODUCTION || req.headers.origin === APP_URL) ? req.headers.origin : APP_URL;
+  res.setHeader('Access-Control-Allow-Origin', corsOrigin);
+  res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
@@ -1028,8 +1083,8 @@ const server = http.createServer(async (req, res) => {
         }
 
         // Set HttpOnly Admin Session Cookie
-        const isSecure = process.env.NODE_ENV === 'production' ? 'Secure; ' : '';
-        const cookieHeader = `${ADMIN_COOKIE_NAME}=${data.token}; Path=/; ${isSecure}HttpOnly; SameSite=Lax; Max-Age=86400`;
+        const cookieAttrs = getAdminCookieSecurityAttrs(req);
+        const cookieHeader = `${ADMIN_COOKIE_NAME}=${data.token}; Path=/; ${cookieAttrs}; Max-Age=86400`;
 
         res.writeHead(200, {
           'Content-Type': 'application/json',
@@ -1051,7 +1106,8 @@ const server = http.createServer(async (req, res) => {
 
   // POST /api/admin/logout
   if (req.method === 'POST' && url.pathname === '/api/admin/logout') {
-    const clearCookie = `${ADMIN_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+    const cookieAttrs = getAdminCookieSecurityAttrs(req);
+    const clearCookie = `${ADMIN_COOKIE_NAME}=; Path=/; ${cookieAttrs}; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
     res.writeHead(200, {
       'Content-Type': 'application/json',
       'Set-Cookie': clearCookie,

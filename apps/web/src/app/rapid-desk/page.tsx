@@ -52,6 +52,17 @@ import {
   queueOfflineDispense,
   queueOfflineRestock,
 } from '@/lib/offline-sync-manager';
+import {
+  ILR_UPDATED_EVENT,
+  IlrLogState,
+  formatTempC,
+  getCurrentShiftLabel,
+  getIlrLogState,
+  hasExcursion,
+  isFreezerTempWithinRange,
+  isIlrTempWithinRange,
+  saveIlrReading,
+} from '@/lib/ilr-log';
 
 interface DrugItem {
   facilityId: string;
@@ -197,6 +208,13 @@ function RapidDeskContent() {
   // Live Shift Transactions (Consolidating both Restocks & Dispenses)
   const [shiftTransactions, setShiftTransactions] = useState<ShiftTransaction[]>([]);
 
+  // Per-clinic Cold-Chain ILR Log State
+  const [ilrState, setIlrState] = useState<IlrLogState | null>(null);
+  const [ilr1Input, setIlr1Input] = useState<string>('');
+  const [ilr2Input, setIlr2Input] = useState<string>('');
+  const [freezerInput, setFreezerInput] = useState<string>('');
+  const [ilrNotesInput, setIlrNotesInput] = useState<string>('');
+
   // Sync view, drug, and operation mode from URL query params (?view=...&drug=...&action=...)
   useEffect(() => {
     const viewParam = searchParams.get('view') as DeskView;
@@ -243,7 +261,7 @@ function RapidDeskContent() {
     setSelectedDrugId(drug.drugId);
     setIntakeStorage(
       (drug.storageLocation || '').includes('ILR') || drug.tier === 'EMERGENCY' || drug.category.includes('Cold')
-        ? 'Cold-Chain ILR Unit 2 (3.4°C)'
+        ? 'Cold-Chain ILR Unit 2'
         : 'Pharmacy Shelf Unit 3'
     );
     setIsMedicineDropdownOpen(false);
@@ -271,7 +289,7 @@ function RapidDeskContent() {
           setIntakeExpiry(`${new Date().getFullYear() + 2}-12`);
           setIntakeStorage(
             first.tier === 'EMERGENCY' || first.category.includes('Cold')
-              ? 'Cold-Chain ILR Unit 2 (3.4°C)'
+              ? 'Cold-Chain ILR Unit 2'
               : 'Pharmacy Shelf Unit 3'
           );
           setIntakeChallan(`DEPOT-CH-${Math.floor(1000 + Math.random() * 9000)}`);
@@ -407,6 +425,74 @@ function RapidDeskContent() {
       }
     };
   }, []);
+
+  // Load and sync clinic-scoped Cold-Chain ILR readings
+  useEffect(() => {
+    const facilityId = currentClinicFacility?.id;
+    if (!facilityId || typeof window === 'undefined') return;
+
+    const hydrateIlr = (state: IlrLogState | null) => {
+      setIlrState(state);
+      if (state?.latest) {
+        setIlr1Input(state.latest.ilr1Temp.toFixed(1));
+        setIlr2Input(state.latest.ilr2Temp.toFixed(1));
+        setFreezerInput(state.latest.freezerTemp.toFixed(1));
+      } else {
+        setIlr1Input('');
+        setIlr2Input('');
+        setFreezerInput('');
+      }
+    };
+
+    hydrateIlr(getIlrLogState(facilityId));
+
+    const handleIlrUpdate = (evt: Event) => {
+      const detail = (evt as CustomEvent<IlrLogState> | undefined)?.detail;
+      if (detail && detail.facilityId === facilityId) {
+        hydrateIlr(detail);
+      } else {
+        hydrateIlr(getIlrLogState(facilityId));
+      }
+    };
+
+    window.addEventListener(ILR_UPDATED_EVENT, handleIlrUpdate);
+    return () => window.removeEventListener(ILR_UPDATED_EVENT, handleIlrUpdate);
+  }, [currentClinicFacility?.id]);
+
+  const handleSaveIlrLog = (e: React.FormEvent) => {
+    e.preventDefault();
+    const facilityId = currentClinicFacility?.id;
+    if (!facilityId) {
+      showToast('Clinic session not loaded yet. Please wait a moment.');
+      return;
+    }
+
+    const t1 = parseFloat(ilr1Input);
+    const t2 = parseFloat(ilr2Input);
+    const tf = parseFloat(freezerInput);
+    if (!Number.isFinite(t1) || !Number.isFinite(t2) || !Number.isFinite(tf)) {
+      showToast('Please enter valid numeric temperatures for ILR 01, ILR 02, and Deep Freezer.');
+      return;
+    }
+
+    const next = saveIlrReading({
+      facilityId,
+      ilr1Temp: t1,
+      ilr2Temp: t2,
+      freezerTemp: tf,
+      recordedBy: currentWorkerName,
+      shiftLabel: getCurrentShiftLabel(),
+      notes: ilrNotesInput,
+    });
+
+    setIlrState(next);
+    setIlrNotesInput('');
+    if (next.latest && hasExcursion(next.latest)) {
+      showToast('⚠️ Cold-chain excursion recorded! Inspect ILR power and backup immediately.');
+    } else {
+      showToast(`❄️ Shift ILR log saved (${formatTempC(t1)} / ${formatTempC(t2)} / ${formatTempC(tf)}).`);
+    }
+  };
 
   // Close doctor dropdown on click outside
   useEffect(() => {
@@ -797,7 +883,7 @@ function RapidDeskContent() {
         storageLocation:
           intakeStorage ||
           (effectiveCategory.includes('Cold') || effectiveTier === 'EMERGENCY'
-            ? 'Cold-Chain ILR Unit 2 (3.4°C)'
+            ? 'Cold-Chain ILR Unit 2'
             : 'Pharmacy Shelf Unit 3'),
         challanNumber: intakeChallan,
       });
@@ -1656,10 +1742,21 @@ function RapidDeskContent() {
             <span className="font-semibold text-slate-700">Cloud Synced</span>
           </div>
           <span className="text-slate-300">|</span>
-          <div className="flex items-center gap-1 font-mono text-[11px] text-cyan-800 bg-cyan-50 px-2 py-1 rounded-md border border-cyan-200/60">
-            <Thermometer className="w-3 h-3 text-cyan-600" />
-            <span>ILR: 3.4°C</span>
-          </div>
+          <button
+            type="button"
+            onClick={() => switchView('cold-storage')}
+            className={`flex items-center gap-1 font-mono text-[11px] px-2 py-1 rounded-md border transition-colors ${
+              !ilrState?.latest
+                ? 'text-amber-800 bg-amber-50 border-amber-200/80 hover:bg-amber-100'
+                : isIlrTempWithinRange(ilrState.latest.ilr1Temp) &&
+                  isIlrTempWithinRange(ilrState.latest.ilr2Temp)
+                ? 'text-cyan-800 bg-cyan-50 border-cyan-200/60 hover:bg-cyan-100'
+                : 'text-rose-800 bg-rose-50 border-rose-300 hover:bg-rose-100'
+            }`}
+          >
+            <Thermometer className="w-3 h-3" />
+            <span>{ilrState?.latest ? `ILR: ${formatTempC(ilrState.latest.ilr1Temp)}` : 'ILR: Log Pending'}</span>
+          </button>
         </div>
       </div>
 
@@ -1808,7 +1905,7 @@ function RapidDeskContent() {
                         <div className="mt-3 p-2 rounded-lg bg-white/80 border border-slate-200/80 text-[11px] flex items-center justify-between text-slate-600">
                           <span className="flex items-center gap-1">
                             <Snowflake className="w-3 h-3 text-cyan-600" />
-                            <span>{item.storageLocation || 'Cold-Chain ILR 2 (3.4°C)'}</span>
+                            <span>{item.storageLocation || 'Cold-Chain ILR Unit 2'}</span>
                           </span>
                           <span className="font-mono text-[10px] text-slate-400">{item.batchNumber || 'LOT-2026-01'}</span>
                         </div>
@@ -1953,86 +2050,277 @@ function RapidDeskContent() {
             </div>
 
             {/* Hardware Telemetry Cards */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 mt-6 pt-5 border-t border-cyan-800/40">
-              {/* Unit 1 */}
-              <div className="bg-slate-900/80 border border-cyan-800/50 rounded-xl p-3.5 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-cyan-300 flex items-center gap-1.5">
-                    <Thermometer className="w-3.5 h-3.5 text-cyan-400" />
-                    ILR Refrigerator 01 (Vaccines)
-                  </span>
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                </div>
-                <div className="flex items-baseline justify-between">
-                  <span className="text-2xl font-bold font-mono text-white">+3.4°C</span>
-                  <span className="text-[10px] font-semibold text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-800">
-                    Optimal (2°C–8°C)
-                  </span>
-                </div>
-                <p className="text-[10px] text-cyan-200/60 font-mono">
-                  Sensor DDL-04 • AC Mains + Battery Backup Active (98%)
-                </p>
-              </div>
+            {(() => {
+              const latest = ilrState?.latest || null;
+              const ilr1Ok = latest ? isIlrTempWithinRange(latest.ilr1Temp) : null;
+              const ilr2Ok = latest ? isIlrTempWithinRange(latest.ilr2Temp) : null;
+              const freezerOk = latest ? isFreezerTempWithinRange(latest.freezerTemp) : null;
+              const loggedAtLabel = latest
+                ? `${latest.recordedBy} • ${new Date(latest.recordedAt).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })} (${latest.shiftLabel})`
+                : 'Awaiting staff check-in for current shift';
 
-              {/* Unit 2 */}
-              <div className="bg-slate-900/80 border border-cyan-800/50 rounded-xl p-3.5 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-cyan-300 flex items-center gap-1.5">
-                    <Thermometer className="w-3.5 h-3.5 text-cyan-400" />
-                    ILR Refrigerator 02 (Antivenoms)
-                  </span>
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                </div>
-                <div className="flex items-baseline justify-between">
-                  <span className="text-2xl font-bold font-mono text-white">+3.8°C</span>
-                  <span className="text-[10px] font-semibold text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-800">
-                    Normal (2°C–8°C)
-                  </span>
-                </div>
-                <p className="text-[10px] text-cyan-200/60 font-mono">
-                  Sensor DDL-09 • Verified at 08:30 AM Shift Handover
-                </p>
-              </div>
+              return (
+                <>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 mt-6 pt-5 border-t border-cyan-800/40">
+                    {/* Unit 1 */}
+                    <div className="bg-slate-900/80 border border-cyan-800/50 rounded-xl p-3.5 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-cyan-300 flex items-center gap-1.5">
+                          <Thermometer className="w-3.5 h-3.5 text-cyan-400" />
+                          ILR Refrigerator 01 (Vaccines)
+                        </span>
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            ilr1Ok === null ? 'bg-amber-400' : ilr1Ok ? 'bg-emerald-400 animate-pulse' : 'bg-rose-500 animate-ping'
+                          }`}
+                        ></span>
+                      </div>
+                      <div className="flex items-baseline justify-between">
+                        <span className="text-2xl font-bold font-mono text-white">
+                          {latest ? formatTempC(latest.ilr1Temp) : '--.-°C'}
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                            ilr1Ok === null
+                              ? 'text-amber-300 bg-amber-950/60 border-amber-700'
+                              : ilr1Ok
+                              ? 'text-emerald-400 bg-emerald-950/60 border-emerald-800'
+                              : 'text-rose-300 bg-rose-950/70 border-rose-700'
+                          }`}
+                        >
+                          {ilr1Ok === null ? 'Pending Check-In' : ilr1Ok ? 'Optimal (2°C–8°C)' : 'Excursion Alert!'}
+                        </span>
+                      </div>
+                      <p className="text-[10px] text-cyan-200/70 font-mono truncate">{loggedAtLabel}</p>
+                    </div>
 
-              {/* Deep Freeze */}
-              <div className="bg-slate-900/80 border border-cyan-800/50 rounded-xl p-3.5 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-cyan-300 flex items-center gap-1.5">
-                    <Snowflake className="w-3.5 h-3.5 text-cyan-400" />
-                    Deep Freezer (Ice Packs)
-                  </span>
-                  <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
-                </div>
-                <div className="flex items-baseline justify-between">
-                  <span className="text-2xl font-bold font-mono text-white">-18.2°C</span>
-                  <span className="text-[10px] font-semibold text-cyan-300 bg-cyan-950/60 px-2 py-0.5 rounded border border-cyan-800">
-                    Conditioned (-15°C to -25°C)
-                  </span>
-                </div>
-                <p className="text-[10px] text-cyan-200/60 font-mono">
-                  24 Conditioned packs ready for referral transit carriers
-                </p>
-              </div>
-            </div>
+                    {/* Unit 2 */}
+                    <div className="bg-slate-900/80 border border-cyan-800/50 rounded-xl p-3.5 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-cyan-300 flex items-center gap-1.5">
+                          <Thermometer className="w-3.5 h-3.5 text-cyan-400" />
+                          ILR Refrigerator 02 (Antivenoms)
+                        </span>
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            ilr2Ok === null ? 'bg-amber-400' : ilr2Ok ? 'bg-emerald-400 animate-pulse' : 'bg-rose-500 animate-ping'
+                          }`}
+                        ></span>
+                      </div>
+                      <div className="flex items-baseline justify-between">
+                        <span className="text-2xl font-bold font-mono text-white">
+                          {latest ? formatTempC(latest.ilr2Temp) : '--.-°C'}
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                            ilr2Ok === null
+                              ? 'text-amber-300 bg-amber-950/60 border-amber-700'
+                              : ilr2Ok
+                              ? 'text-emerald-400 bg-emerald-950/60 border-emerald-800'
+                              : 'text-rose-300 bg-rose-950/70 border-rose-700'
+                          }`}
+                        >
+                          {ilr2Ok === null ? 'Pending Check-In' : ilr2Ok ? 'Normal (2°C–8°C)' : 'Excursion Alert!'}
+                        </span>
+                      </div>
+                      <p className="text-[10px] text-cyan-200/70 font-mono truncate">{loggedAtLabel}</p>
+                    </div>
+
+                    {/* Deep Freeze */}
+                    <div className="bg-slate-900/80 border border-cyan-800/50 rounded-xl p-3.5 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-cyan-300 flex items-center gap-1.5">
+                          <Snowflake className="w-3.5 h-3.5 text-cyan-400" />
+                          Deep Freezer (Ice Packs)
+                        </span>
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            freezerOk === null ? 'bg-amber-400' : freezerOk ? 'bg-emerald-400' : 'bg-rose-500 animate-ping'
+                          }`}
+                        ></span>
+                      </div>
+                      <div className="flex items-baseline justify-between">
+                        <span className="text-2xl font-bold font-mono text-white">
+                          {latest ? formatTempC(latest.freezerTemp) : '--.-°C'}
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                            freezerOk === null
+                              ? 'text-amber-300 bg-amber-950/60 border-amber-700'
+                              : freezerOk
+                              ? 'text-cyan-300 bg-cyan-950/60 border-cyan-800'
+                              : 'text-rose-300 bg-rose-950/70 border-rose-700'
+                          }`}
+                        >
+                          {freezerOk === null
+                            ? 'Pending Check-In'
+                            : freezerOk
+                            ? 'Conditioned (-15°C to -25°C)'
+                            : 'Temp Alert!'}
+                        </span>
+                      </div>
+                      <p className="text-[10px] text-cyan-200/70 font-mono truncate">
+                        {latest?.notes ? `Note: ${latest.notes}` : loggedAtLabel}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Per-Shift Editable Cold-Chain ILR Check-In Form */}
+                  <form
+                    onSubmit={handleSaveIlrLog}
+                    className="mt-4 bg-slate-900/90 border border-cyan-700/60 rounded-xl p-4 space-y-3"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                      <div>
+                        <h3 className="text-xs font-bold text-white uppercase tracking-wider">
+                          Log Shift ILR Temperature Check-In ({currentClinicFacility?.name || 'Active Clinic'})
+                        </h3>
+                        <p className="text-[11px] text-cyan-200/75">
+                          Readings are saved per clinic & shift ({getCurrentShiftLabel()}) by {currentWorkerName}.
+                        </p>
+                      </div>
+                      <span className="text-[10px] font-mono text-cyan-300 bg-cyan-950/70 px-2 py-1 rounded border border-cyan-800">
+                        Target: ILR 2.0–8.0°C | DF -25.0 to -15.0°C
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-end">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-cyan-200 mb-1">
+                          ILR 01 Vaccines (°C)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          required
+                          value={ilr1Input}
+                          onChange={(e) => setIlr1Input(e.target.value)}
+                          placeholder="e.g. 3.6"
+                          className="w-full h-9 px-2.5 rounded-lg bg-slate-800 border border-cyan-700/70 text-xs font-mono text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-cyan-400"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-cyan-200 mb-1">
+                          ILR 02 Antivenoms (°C)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          required
+                          value={ilr2Input}
+                          onChange={(e) => setIlr2Input(e.target.value)}
+                          placeholder="e.g. 4.1"
+                          className="w-full h-9 px-2.5 rounded-lg bg-slate-800 border border-cyan-700/70 text-xs font-mono text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-cyan-400"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-cyan-200 mb-1">
+                          Deep Freezer (°C)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          required
+                          value={freezerInput}
+                          onChange={(e) => setFreezerInput(e.target.value)}
+                          placeholder="e.g. -18.5"
+                          className="w-full h-9 px-2.5 rounded-lg bg-slate-800 border border-cyan-700/70 text-xs font-mono text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-cyan-400"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-cyan-200 mb-1">
+                          Shift Check Note (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={ilrNotesInput}
+                          onChange={(e) => setIlrNotesInput(e.target.value)}
+                          placeholder="Door seal & ice packs checked"
+                          className="w-full h-9 px-2.5 rounded-lg bg-slate-800 border border-cyan-700/70 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-cyan-400"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        className="h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors flex items-center justify-center gap-1.5"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Save Shift Reading</span>
+                      </button>
+                    </div>
+                  </form>
+                </>
+              );
+            })()}
           </div>
 
-          {/* Cold Chain Compliance Assurance Banner */}
-          <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-              <div>
-                <span className="text-xs font-bold text-slate-900">
-                  Zero Temperature Excursions in Past 30 Days
-                </span>
-                <span className="text-[11px] text-slate-500 block">
-                  Continuous digital data logger logging conforms to WHO/PQS and MoHFW guidelines.
-                </span>
+          {/* Cold Chain Compliance Assurance & Shift History Banner */}
+          {(() => {
+            const history = ilrState?.history || [];
+            const excursionCount = history.filter(hasExcursion).length;
+            const latest = ilrState?.latest || null;
+
+            return (
+              <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    {excursionCount > 0 ? (
+                      <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0" />
+                    ) : (
+                      <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                    )}
+                    <div>
+                      <span className="text-xs font-bold text-slate-900">
+                        {!latest
+                          ? 'Shift ILR Temperature Check-In Required'
+                          : excursionCount === 0
+                          ? `Zero Temperature Excursions Across ${history.length} Logged Check-In${history.length === 1 ? '' : 's'}`
+                          : `${excursionCount} Temperature Excursion${excursionCount === 1 ? '' : 's'} Recorded in Clinic Log`}
+                      </span>
+                      <span className="text-[11px] text-slate-500 block">
+                        {latest
+                          ? `Last verified by ${latest.recordedBy} on ${new Date(latest.recordedAt).toLocaleString()} (${latest.shiftLabel})`
+                          : 'Record manual digital thermometer readings for ILR 01, ILR 02, and Deep Freezer above.'}
+                      </span>
+                    </div>
+                  </div>
+                  <span className="font-mono text-xs text-slate-600 bg-slate-50 px-2.5 py-1 rounded-md border border-slate-200 shrink-0">
+                    {history.length} Shift Log{history.length === 1 ? '' : 's'} Saved
+                  </span>
+                </div>
+
+                {history.length > 0 && (
+                  <div className="pt-2 border-t border-slate-100 grid grid-cols-1 md:grid-cols-3 gap-2">
+                    {history.slice(0, 3).map((entry) => {
+                      const flagged = hasExcursion(entry);
+                      return (
+                        <div
+                          key={entry.id}
+                          className={`p-2 rounded-lg border text-[11px] flex flex-col gap-0.5 ${
+                            flagged ? 'bg-rose-50/70 border-rose-200 text-rose-900' : 'bg-slate-50 border-slate-200 text-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between font-mono font-bold">
+                            <span>
+                              {formatTempC(entry.ilr1Temp)} / {formatTempC(entry.ilr2Temp)} / {formatTempC(entry.freezerTemp)}
+                            </span>
+                            <span className="text-[10px] font-sans font-semibold">
+                              {flagged ? 'Excursion' : 'Compliant'}
+                            </span>
+                          </div>
+                          <span className="text-[10px] text-slate-500 truncate">
+                            {entry.recordedBy} • {new Date(entry.recordedAt).toLocaleString()}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            </div>
-            <span className="font-mono text-xs text-slate-500 bg-slate-50 px-2.5 py-1 rounded-md border border-slate-200 shrink-0">
-              Last Calibration: 15 Aug 2026
-            </span>
-          </div>
+            );
+          })()}
 
           {/* Cold Chain Inventory Cards */}
           <div className="space-y-3">
@@ -2297,7 +2585,7 @@ function RapidDeskContent() {
                               setIntakeStorage(
                                 match.storageLocation ||
                                   (match.tier === 'EMERGENCY' || match.category.includes('Cold')
-                                    ? 'Cold-Chain ILR Unit 2 (3.4°C)'
+                                    ? 'Cold-Chain ILR Unit 2'
                                     : 'Pharmacy Shelf Unit 3')
                               );
                             } else {
@@ -2468,7 +2756,7 @@ function RapidDeskContent() {
                                 const cat = e.target.value;
                                 setCustomCategory(cat);
                                 if (cat.includes('Vaccines') || cat.includes('Antivenom') || cat.includes('Cold')) {
-                                  setIntakeStorage('Cold-Chain ILR Unit 2 (3.4°C)');
+                                  setIntakeStorage('Cold-Chain ILR Unit 2');
                                 }
                               }}
                               className="w-full h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"

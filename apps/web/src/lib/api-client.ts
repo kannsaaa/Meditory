@@ -33,6 +33,13 @@ export function getStoredToken(): string | null {
   return null;
 }
 
+function getCookieSecurityAttrs(): string {
+  const isHttpsOrProd =
+    process.env.NODE_ENV === 'production' ||
+    (typeof window !== 'undefined' && window.location.protocol === 'https:');
+  return isHttpsOrProd ? 'SameSite=Strict; Secure' : 'SameSite=Lax';
+}
+
 export function setStoredSession(
   token: string,
   user?: any,
@@ -54,16 +61,17 @@ export function setStoredSession(
     if (token) {
       sessionStorage.setItem('meditory_token', token);
       sessionStorage.setItem('meditory_remember', rememberTerminal ? 'true' : 'false');
+      const cookieAttrs = getCookieSecurityAttrs();
       if (rememberTerminal) {
         localStorage.setItem('meditory_token', token);
         localStorage.setItem('meditory_remember', 'true');
-        document.cookie = `meditory_session=${encodeURIComponent(token)}; path=/; max-age=43200; SameSite=Lax`;
+        document.cookie = `meditory_session=${encodeURIComponent(token)}; path=/; max-age=43200; ${cookieAttrs}`;
       } else {
         localStorage.removeItem('meditory_token');
         localStorage.removeItem('meditory_user');
         localStorage.removeItem('meditory_facility');
         localStorage.removeItem('meditory_remember');
-        document.cookie = `meditory_session=${encodeURIComponent(token)}; path=/; SameSite=Lax`;
+        document.cookie = `meditory_session=${encodeURIComponent(token)}; path=/; ${cookieAttrs}`;
       }
     }
     if (user) {
@@ -96,7 +104,7 @@ export function clearStoredSession() {
     localStorage.removeItem('meditory_user');
     localStorage.removeItem('meditory_facility');
     localStorage.removeItem('meditory_remember');
-    document.cookie = 'meditory_session=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
+    document.cookie = `meditory_session=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; ${getCookieSecurityAttrs()}`;
     clearAllOfflineStores().catch(() => {});
   } catch {
     // ignore

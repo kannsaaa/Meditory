@@ -21,6 +21,13 @@ import {
   Loader2,
 } from 'lucide-react';
 import { api, clearStoredSession, ensureTerminalSession } from '@/lib/api-client';
+import {
+  ILR_UPDATED_EVENT,
+  IlrLogState,
+  formatTempC,
+  getIlrLogState,
+  isIlrTempWithinRange,
+} from '@/lib/ilr-log';
 import StockAlertSystem from '@/components/StockAlertSystem';
 import TransferRequisitionsDesk from '@/components/TransferRequisitionsDesk';
 import NetworkStatusBanner from '@/components/NetworkStatusBanner';
@@ -46,6 +53,8 @@ export default function WorkstationShell({
 
   const [workerName, setWorkerName] = useState('Duty Medical Officer');
   const [facilityName, setFacilityName] = useState('Health Facility');
+  const [facilityId, setFacilityId] = useState<string | null>(null);
+  const [ilrState, setIlrState] = useState<IlrLogState | null>(null);
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [isTransfersOpen, setIsTransfersOpen] = useState(false);
   const [isDirectoryOpen, setIsDirectoryOpen] = useState(false);
@@ -101,6 +110,10 @@ export default function WorkstationShell({
       if (storedFacility) {
         const f = JSON.parse(storedFacility);
         if (f.name) setFacilityName(f.name);
+        if (f.id) {
+          setFacilityId(f.id);
+          setIlrState(getIlrLogState(f.id));
+        }
       }
     } catch {
       // fallback to pre-seeded defaults
@@ -125,6 +138,11 @@ export default function WorkstationShell({
           } else {
             if (data.user?.name) setWorkerName(data.user.name);
             if (data.facility?.name) setFacilityName(data.facility.name);
+            const activeFacId = data.facility?.id || data.user?.facilityId || null;
+            if (activeFacId) {
+              setFacilityId(activeFacId);
+              setIlrState(getIlrLogState(activeFacId));
+            }
             setIsCheckingAuth(false);
           }
         })
@@ -139,6 +157,25 @@ export default function WorkstationShell({
       active = false;
     };
   }, [router]);
+
+  useEffect(() => {
+    if (!facilityId || typeof window === 'undefined') return;
+    const syncIlr = (evt?: Event) => {
+      const detail = (evt as CustomEvent<IlrLogState> | undefined)?.detail;
+      if (detail && detail.facilityId === facilityId) {
+        setIlrState(detail);
+      } else {
+        setIlrState(getIlrLogState(facilityId));
+      }
+    };
+    setIlrState(getIlrLogState(facilityId));
+    window.addEventListener(ILR_UPDATED_EVENT, syncIlr);
+    window.addEventListener('storage', syncIlr);
+    return () => {
+      window.removeEventListener(ILR_UPDATED_EVENT, syncIlr);
+      window.removeEventListener('storage', syncIlr);
+    };
+  }, [facilityId]);
 
   const handleSignOut = async () => {
     try {
@@ -399,15 +436,45 @@ export default function WorkstationShell({
             <StockAlertSystem />
 
             {/* Cold Storage Telemetry Chip */}
-            <Link
-              href="/rapid-desk?view=cold-storage"
-              className="hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-cyan-50 hover:bg-cyan-100 text-cyan-900 border border-cyan-200/80 text-xs font-semibold transition-all"
-              title="Cold Storage (ILR) Telemetry: 3.4°C"
-            >
-              <Snowflake className="w-3.5 h-3.5 text-cyan-600 animate-pulse" />
-              <span className="font-mono">3.4°C</span>
-              <span className="text-[10px] bg-cyan-200/70 text-cyan-800 px-1 py-0.2 rounded font-medium">ILR Normal</span>
-            </Link>
+            {(() => {
+              const latestIlr = ilrState?.latest || null;
+              const isNormal = latestIlr
+                ? isIlrTempWithinRange(latestIlr.ilr1Temp) && isIlrTempWithinRange(latestIlr.ilr2Temp)
+                : true;
+              return (
+                <Link
+                  href="/rapid-desk?view=cold-storage"
+                  className={`hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
+                    !latestIlr
+                      ? 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-200/80'
+                      : isNormal
+                      ? 'bg-cyan-50 hover:bg-cyan-100 text-cyan-900 border-cyan-200/80'
+                      : 'bg-rose-50 hover:bg-rose-100 text-rose-900 border-rose-300 animate-pulse'
+                  }`}
+                  title={
+                    latestIlr
+                      ? `ILR 1: ${formatTempC(latestIlr.ilr1Temp)}, ILR 2: ${formatTempC(latestIlr.ilr2Temp)} • Logged by ${latestIlr.recordedBy}`
+                      : 'No ILR temperature reading logged yet for this clinic — click to log shift check-in'
+                  }
+                >
+                  <Snowflake className={`w-3.5 h-3.5 ${!latestIlr ? 'text-amber-600' : isNormal ? 'text-cyan-600' : 'text-rose-600'}`} />
+                  <span className="font-mono">
+                    {latestIlr ? formatTempC(latestIlr.ilr1Temp) : 'ILR Log'}
+                  </span>
+                  <span
+                    className={`text-[10px] px-1 py-0.2 rounded font-medium ${
+                      !latestIlr
+                        ? 'bg-amber-200/70 text-amber-900'
+                        : isNormal
+                        ? 'bg-cyan-200/70 text-cyan-800'
+                        : 'bg-rose-200 text-rose-900'
+                    }`}
+                  >
+                    {!latestIlr ? 'Check-In Due' : isNormal ? 'ILR Normal' : 'Excursion'}
+                  </span>
+                </Link>
+              );
+            })()}
 
             {/* Unified Stock Desk Quick Action */}
             <Link

@@ -121,7 +121,7 @@ export default function LoginPage() {
         <div className="flex items-center gap-4">
           {/* District Admin Authority Portal Link */}
           <a
-            href="http://localhost:3005"
+            href={process.env.NEXT_PUBLIC_ADMIN_URL || 'http://localhost:3005'}
             target="_blank"
             rel="noreferrer"
             className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-slate-200 text-xs text-on-surface hover:bg-slate-50 transition-all shadow-xs"
@@ -406,8 +406,8 @@ export default function LoginPage() {
           <div className="flex items-center gap-1.5">
             <ThermometerSnowflake className="w-4 h-4 text-secondary" />
             <span>
-              Cold-Chain Main ILR:{' '}
-              <strong className="text-on-surface font-semibold font-mono">3.8°C (Normal)</strong>
+              Cold-Chain Protocol:{' '}
+              <strong className="text-on-surface font-semibold font-mono">2°C–8°C (WHO PQS)</strong>
             </span>
           </div>
         </div>

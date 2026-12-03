@@ -1,5 +1,7 @@
 import { APIGatewayProxyEventV2 } from 'aws-lambda';
-import { loginHandler, meHandler } from './handlers/auth.js';
+import { loginHandler, meHandler, logoutHandler } from './handlers/auth.js';
+import { healthHandler } from './handlers/health.js';
+import { resetRateLimiter } from './shared/rate-limiter.js';
 import { inventoryHandler } from './handlers/inventory.js';
 import { dispenseHandler } from './handlers/dispense.js';
 import { restockHandler } from './handlers/restock.js';
@@ -783,6 +785,74 @@ async function runTests() {
   const rejectData = JSON.parse(rejectRes.body);
   assert(rejectRes.statusCode === 200, 'Admin POST /admin/registrations/reject returns HTTP 200');
   assert(rejectData.status === 'REJECTED', 'Application marked as REJECTED');
+
+  // --- 10. PRODUCTION SECURITY & RATE LIMITING TESTS ---
+  console.log(`\n[Group 10: Health Check, HTTPS Cookies & Sliding-Window Rate Limiter]`);
+
+  const healthRes = await healthHandler();
+  const healthData = JSON.parse(healthRes.body);
+  assert(healthRes.statusCode === 200 && healthData.status === 'ok', 'Public /health endpoint returns HTTP 200 ok');
+
+  const httpsLoginRes = await loginHandler(
+    createMockEvent({
+      method: 'POST',
+      path: '/auth/login',
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-for': '10.10.10.99' },
+      body: { email: 'rahul.sharma@phc-alibag.in', password: 'Password@123' },
+    })
+  );
+  const httpsCookie = httpsLoginRes.headers['Set-Cookie'] || '';
+  assert(
+    httpsCookie.includes('Secure') && httpsCookie.includes('SameSite=Strict'),
+    'HTTPS login sets Secure and SameSite=Strict cookie attributes'
+  );
+
+  const httpsLogoutRes = await logoutHandler(
+    createMockEvent({
+      method: 'POST',
+      path: '/auth/logout',
+      headers: { 'x-forwarded-proto': 'https' },
+    })
+  );
+  const httpsClearCookie = httpsLogoutRes.headers['Set-Cookie'] || '';
+  assert(
+    httpsClearCookie.includes('Secure') && httpsClearCookie.includes('SameSite=Strict') && httpsClearCookie.includes('Max-Age=0'),
+    'HTTPS logout clears cookie with Secure and SameSite=Strict'
+  );
+
+  resetRateLimiter();
+  let login429Res: any = null;
+  for (let i = 0; i < 16; i++) {
+    login429Res = await loginHandler(
+      createMockEvent({
+        method: 'POST',
+        path: '/auth/login',
+        headers: { 'x-forwarded-for': '10.10.10.1' },
+        body: {}, // triggers 400 after passing rate limiter up to 15th attempt
+      })
+    );
+  }
+  assert(
+    login429Res?.statusCode === 429 && Boolean(login429Res?.headers?.['Retry-After']),
+    'Sliding-window rate limiter blocks 16th /auth/login attempt with HTTP 429 + Retry-After'
+  );
+
+  let reg429Res: any = null;
+  for (let i = 0; i < 6; i++) {
+    reg429Res = await registerFacilityHandler(
+      createMockEvent({
+        method: 'POST',
+        path: '/facilities/register',
+        headers: { 'x-forwarded-for': '10.10.10.2' },
+        body: {}, // triggers 400 after passing rate limiter up to 5th attempt
+      })
+    );
+  }
+  assert(
+    reg429Res?.statusCode === 429 && Boolean(reg429Res?.headers?.['Retry-After']),
+    'Sliding-window rate limiter blocks 6th /facilities/register attempt with HTTP 429 + Retry-After'
+  );
+  resetRateLimiter();
 
   console.log(`\n======================================================`);
   console.log(`🏁 Test Summary: ${passed} Passed, ${failed} Failed`);

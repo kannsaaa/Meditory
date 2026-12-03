@@ -1,8 +1,13 @@
 import { ApiErrorResponse } from '@meditory/shared';
 
+const DEFAULT_CORS_ORIGIN =
+  process.env.APP_URL ||
+  process.env.FRONTEND_URL ||
+  (process.env.NODE_ENV !== 'production' ? 'http://localhost:3000' : '');
+
 const CORS_HEADERS: Record<string, string> = {
   'Content-Type': 'application/json',
-  'Access-Control-Allow-Origin': process.env.FRONTEND_URL || 'http://localhost:3000',
+  ...(DEFAULT_CORS_ORIGIN ? { 'Access-Control-Allow-Origin': DEFAULT_CORS_ORIGIN } : {}),
   'Access-Control-Allow-Credentials': 'true',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, Cookie',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',

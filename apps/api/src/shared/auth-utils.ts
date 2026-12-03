@@ -7,8 +7,36 @@ loadEnv();
 const DEFAULT_TOKEN_EXPIRY = '24h';
 export const AUTH_COOKIE_NAME = 'meditory_session';
 
+const DEV_JWT_FALLBACK = 'meditory_development_secret_key_bharat_2026';
+const KNOWN_INSECURE_DEFAULTS = new Set([
+  DEV_JWT_FALLBACK,
+  'meditory_production_secret_key_bharat_2026',
+  'meditory_super_secret_jwt_key_bharat_2026_change_in_production',
+]);
+
+function resolveJwtSecret(): string {
+  const configured = process.env.JWT_SECRET?.trim() || '';
+  if (process.env.NODE_ENV === 'production') {
+    if (!configured || KNOWN_INSECURE_DEFAULTS.has(configured)) {
+      throw new Error(
+        '[Security Fatal] JWT_SECRET must be set to a unique production secret when NODE_ENV=production; development fallback secrets are not permitted.'
+      );
+    }
+  }
+  return configured || DEV_JWT_FALLBACK;
+}
+
+// Validate immediately on module startup
+resolveJwtSecret();
+
 function getJwtSecret(): string {
-  return process.env.JWT_SECRET || 'meditory_development_secret_key_bharat_2026';
+  return resolveJwtSecret();
+}
+
+export function isSecureTransport(headers: Record<string, string | undefined> = {}): boolean {
+  if (process.env.NODE_ENV === 'production') return true;
+  const proto = headers['x-forwarded-proto'] || headers['X-Forwarded-Proto'];
+  return typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https';
 }
 
 /**
@@ -35,20 +63,30 @@ export function verifyToken(token: string): JWTPayload | null {
 }
 
 /**
- * Creates an HttpOnly, SameSite=Lax Set-Cookie header string.
+ * Creates an HttpOnly Set-Cookie header string.
+ * Uses Secure + SameSite=Strict in production or over HTTPS, otherwise SameSite=Lax for local HTTP.
  * When maxAgeSeconds is null, emits a browser-session cookie without Max-Age.
  */
-export function buildCookieHeader(token: string, maxAgeSeconds: number | null = 86400): string {
-  const isSecure = process.env.NODE_ENV === 'production' ? 'Secure; ' : '';
+export function buildCookieHeader(
+  token: string,
+  maxAgeSeconds: number | null = 86400,
+  isHttps: boolean = false
+): string {
+  const secureTransport = process.env.NODE_ENV === 'production' || isHttps;
+  const secureAttr = secureTransport ? 'Secure; ' : '';
+  const sameSite = secureTransport ? 'SameSite=Strict' : 'SameSite=Lax';
   const maxAgePart = typeof maxAgeSeconds === 'number' ? `; Max-Age=${maxAgeSeconds}` : '';
-  return `${AUTH_COOKIE_NAME}=${token}; Path=/; ${isSecure}HttpOnly; SameSite=Lax${maxAgePart}`;
+  return `${AUTH_COOKIE_NAME}=${token}; Path=/; ${secureAttr}HttpOnly; ${sameSite}${maxAgePart}`;
 }
 
 /**
  * Creates a clear-cookie header string to log out
  */
-export function buildClearCookieHeader(): string {
-  return `${AUTH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+export function buildClearCookieHeader(isHttps: boolean = false): string {
+  const secureTransport = process.env.NODE_ENV === 'production' || isHttps;
+  const secureAttr = secureTransport ? 'Secure; ' : '';
+  const sameSite = secureTransport ? 'SameSite=Strict' : 'SameSite=Lax';
+  return `${AUTH_COOKIE_NAME}=; Path=/; ${secureAttr}HttpOnly; ${sameSite}; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
 }
 
 /**

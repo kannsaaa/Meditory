@@ -6,6 +6,7 @@ import http from 'http';
 import { URL } from 'url';
 import { APIGatewayProxyEventV2 } from 'aws-lambda';
 import { loginHandler, meHandler, logoutHandler } from './handlers/auth.js';
+import { healthHandler } from './handlers/health.js';
 import { inventoryHandler } from './handlers/inventory.js';
 import { dispenseHandler } from './handlers/dispense.js';
 import { restockHandler } from './handlers/restock.js';
@@ -45,6 +46,11 @@ function toLambdaEvent(
   });
 
   const cookies: string[] = req.headers.cookie ? req.headers.cookie.split(';').map((c) => c.trim()) : [];
+  const xff = req.headers['x-forwarded-for'];
+  const clientIp =
+    (Array.isArray(xff) ? xff[0] : xff)?.split(',')[0]?.trim() ||
+    req.socket?.remoteAddress ||
+    '127.0.0.1';
 
   return {
     version: '2.0',
@@ -65,7 +71,7 @@ function toLambdaEvent(
         method: req.method || 'GET',
         path: url.pathname,
         protocol: 'HTTP/1.1',
-        sourceIp: '127.0.0.1',
+        sourceIp: clientIp,
         userAgent: req.headers['user-agent'] || '',
       },
       requestId: `req-${Date.now()}`,
@@ -106,10 +112,12 @@ const server = http.createServer(async (req, res) => {
       const path = url.pathname.replace(/^\/api/, '');
       const method = req.method;
 
-      if (method === 'POST' && path === '/auth/login') {
+      if (method === 'GET' && path === '/health') {
+        response = await healthHandler(event);
+      } else if (method === 'POST' && path === '/auth/login') {
         response = await loginHandler(event);
       } else if (method === 'POST' && path === '/auth/logout') {
-        response = await logoutHandler();
+        response = await logoutHandler(event);
       } else if (method === 'GET' && path === '/auth/me') {
         response = await meHandler(event);
       } else if (method === 'GET' && path === '/clinic/inventory') {

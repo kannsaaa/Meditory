@@ -183,7 +183,7 @@ export default function RegisterClinicPage() {
 
         <div className="flex items-center gap-3">
           <a
-            href="http://localhost:3005"
+            href={process.env.NEXT_PUBLIC_ADMIN_URL || 'http://localhost:3005'}
             target="_blank"
             rel="noreferrer"
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-surface-container-high border border-slate-200 text-xs font-semibold text-primary hover:bg-slate-100 transition-all shadow-xs"
@@ -281,7 +281,7 @@ export default function RegisterClinicPage() {
 
             <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-4">
               <a
-                href="http://localhost:3005"
+                href={process.env.NEXT_PUBLIC_ADMIN_URL || 'http://localhost:3005'}
                 target="_blank"
                 rel="noreferrer"
                 className="w-full sm:w-auto h-11 px-6 rounded-lg bg-primary-container text-white text-xs font-bold flex items-center justify-center gap-2 hover:bg-primary transition-all shadow-sm"

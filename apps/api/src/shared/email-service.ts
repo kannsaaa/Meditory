@@ -58,6 +58,15 @@ async function getTransporter(): Promise<Transporter> {
 const FROM_ADDRESS =
   process.env.SMTP_FROM || 'Meditory District Health Authority <notifications@meditory.gov.in>';
 
+function getAppBaseUrl(): string {
+  const configured = process.env.APP_URL?.trim();
+  if (configured) return configured.replace(/\/+$/, '');
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('[EmailService] APP_URL environment variable must be set when NODE_ENV=production.');
+  }
+  return 'http://localhost:3000';
+}
+
 /**
  * 1. Send Clinic Registration Application Received Email
  */
@@ -276,7 +285,7 @@ export async function sendClinicApprovalEmail(params: {
       </div>
 
       <div style="text-align: center; margin: 24px 0 12px 0;">
-        <a href="http://localhost:3000/login" class="cta-btn">
+        <a href="${getAppBaseUrl()}/login" class="cta-btn">
           Access Dispensary Terminal →
         </a>
       </div>

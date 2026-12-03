@@ -18,6 +18,7 @@ import {
 } from '@meditory/shared';
 import { docClient } from '../shared/ddb.js';
 import { requireAdminSession } from '../authorizer/index.js';
+import { enforceRateLimit } from '../shared/rate-limiter.js';
 import { successResponse, badRequest, unauthorized, forbidden, notFound } from '../shared/response.js';
 import {
   sendClinicRegistrationSubmittedEmail,
@@ -101,6 +102,15 @@ const STARTER_INVENTORY_ITEMS = [
  * The facility and lead doctor are saved in 'PENDING_APPROVAL' state.
  */
 export async function registerFacilityHandler(event: APIGatewayProxyEventV2) {
+  const rateLimited = enforceRateLimit(event, {
+    routeKey: '/facilities/register',
+    windowMs: 60_000,
+    maxRequests: 5,
+  });
+  if (rateLimited) {
+    return rateLimited;
+  }
+
   if (!event.body) {
     return badRequest('Request body is required.');
   }
