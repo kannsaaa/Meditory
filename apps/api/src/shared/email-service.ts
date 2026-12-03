@@ -16,7 +16,8 @@ async function getTransporter(): Promise<Transporter> {
   const smtpHost = process.env.SMTP_HOST;
   const smtpUser = process.env.SMTP_USER;
   const smtpPass = process.env.SMTP_PASS;
-  const smtpPort = process.env.SMTP_PORT ? parseInt(process.env.PORT || '587', 10) : 587;
+  const parsedSmtpPort = process.env.SMTP_PORT ? parseInt(process.env.SMTP_PORT, 10) : 587;
+  const smtpPort = Number.isFinite(parsedSmtpPort) ? parsedSmtpPort : 587;
 
   if (smtpHost && smtpUser && smtpPass) {
     // Real custom SMTP server configured in environment

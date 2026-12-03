@@ -1,11 +1,132 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import dotenv from 'dotenv';
 import {
   DynamoDBClient,
   CreateTableCommand,
   DescribeTableCommand,
   ResourceNotFoundException,
 } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
-import { TABLE_NAMES, INDEX_NAMES } from '@meditory/shared';
+import { DynamoDBDocumentClient, QueryCommand } from '@aws-sdk/lib-dynamodb';
+import { TABLE_NAMES, INDEX_NAMES, AuditLogEntry } from '@meditory/shared';
+
+let envLoaded = false;
+
+/**
+ * Loads monorepo root .env when running locally so DYNAMODB_ENDPOINT, JWT_SECRET, etc. are available
+ * regardless of whether the process started in workspace root or apps/api.
+ */
+export function loadEnv(): void {
+  if (envLoaded) return;
+  envLoaded = true;
+
+  const candidates = [
+    path.resolve(process.cwd(), '.env'),
+    path.resolve(process.cwd(), '../../.env'),
+    path.resolve(__dirname, '../../../../.env'),
+    path.resolve(__dirname, '../../../.env'),
+  ];
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      dotenv.config({ path: candidate });
+      break;
+    }
+  }
+}
+
+loadEnv();
+
+let lastAuditTimestampMs = 0;
+
+/**
+ * Generates a strictly monotonic, collision-safe ISO-8601 timestamp string
+ * for Meditory_AuditLogs sort keys under rapid or batched writes.
+ */
+export function nextUniqueAuditTimestamp(baseMs: number = Date.now()): string {
+  const monotonicMs = Math.max(baseMs, lastAuditTimestampMs + 1);
+  lastAuditTimestampMs = monotonicMs;
+  const iso = new Date(monotonicMs).toISOString();
+  const microSuffix = String(Math.floor(Math.random() * 1000)).padStart(3, '0');
+  return `${iso.slice(0, -1)}${microSuffix}Z`;
+}
+
+/**
+ * Generates a unique audit transaction identifier
+ */
+export function generateAuditId(timestamp: string): string {
+  const compact = timestamp.replace(/[-:T.Z]/g, '').slice(0, 14);
+  const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
+  return `AUD-${compact}-${rand}`;
+}
+
+/**
+ * Computes a deterministic SHA-256 digest over an audit log entry's canonical fields.
+ */
+export function computeAuditSha256(entry: Omit<AuditLogEntry, 'sha256Hash'>): string {
+  const canonical = JSON.stringify({
+    id: entry.id || '',
+    facilityId: entry.facilityId,
+    timestamp: entry.timestamp,
+    action: entry.action,
+    delta: entry.delta,
+    previousQuantity: entry.previousQuantity,
+    newQuantity: entry.newQuantity,
+    drugId: entry.drugId,
+    drugName: entry.drugName,
+    workerId: entry.workerId,
+    workerName: entry.workerName,
+    dispensedTo: entry.dispensedTo || '',
+    patientName: entry.patientName || '',
+    notes: entry.notes || '',
+    batchNumber: entry.batchNumber || '',
+    previousHash: entry.previousHash || 'GENESIS',
+  });
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+/**
+ * Fetches the most recent SHA-256 digest for a facility's audit chain (returns 'GENESIS' if empty).
+ */
+export async function getLatestAuditHash(facilityId: string): Promise<string> {
+  try {
+    const res = await docClient.send(
+      new QueryCommand({
+        TableName: TABLE_NAMES.AUDIT_LOGS,
+        KeyConditionExpression: 'facilityId = :fId',
+        ExpressionAttributeValues: { ':fId': facilityId },
+        ScanIndexForward: false,
+        Limit: 1,
+        ProjectionExpression: 'sha256Hash',
+      })
+    );
+    const latest = res.Items?.[0] as { sha256Hash?: string } | undefined;
+    return latest?.sha256Hash || 'GENESIS';
+  } catch {
+    return 'GENESIS';
+  }
+}
+
+/**
+ * Builds a complete, SHA-256 signed audit log entry ready for DynamoDB persistence.
+ */
+export function signAuditEntry<T extends Omit<AuditLogEntry, 'id' | 'sha256Hash'>>(
+  entry: T,
+  previousHash: string = 'GENESIS'
+): T & { id: string; previousHash: string; sha256Hash: string } {
+  const id = generateAuditId(entry.timestamp);
+  const payload = {
+    ...entry,
+    id,
+    previousHash,
+  };
+  const sha256Hash = computeAuditSha256(payload);
+  return {
+    ...payload,
+    sha256Hash,
+  };
+}
 
 export { TABLE_NAMES, INDEX_NAMES };
 

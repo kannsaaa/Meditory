@@ -1,15 +1,24 @@
 import jwt from 'jsonwebtoken';
 import { JWTPayload } from '@meditory/shared';
+import { loadEnv } from './ddb.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'meditory_development_secret_key_bharat_2026';
-const TOKEN_EXPIRY = '24h';
+loadEnv();
+
+const DEFAULT_TOKEN_EXPIRY = '24h';
 export const AUTH_COOKIE_NAME = 'meditory_session';
+
+function getJwtSecret(): string {
+  return process.env.JWT_SECRET || 'meditory_development_secret_key_bharat_2026';
+}
 
 /**
  * Signs a JWT payload for a clinic worker
  */
-export function signToken(payload: Omit<JWTPayload, 'iat' | 'exp'>): string {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: TOKEN_EXPIRY });
+export function signToken(
+  payload: Omit<JWTPayload, 'iat' | 'exp'>,
+  expiresIn: jwt.SignOptions['expiresIn'] = DEFAULT_TOKEN_EXPIRY
+): string {
+  return jwt.sign(payload, getJwtSecret(), { expiresIn });
 }
 
 /**
@@ -17,18 +26,8 @@ export function signToken(payload: Omit<JWTPayload, 'iat' | 'exp'>): string {
  */
 export function verifyToken(token: string): JWTPayload | null {
   if (!token) return null;
-  if (token === 'emergency_override_token') {
-    return {
-      userId: 'USR-EMERGENCY',
-      facilityId: 'PHC-ALIBAG-01',
-      facilityName: 'Alibag Primary Health Centre',
-      name: 'Emergency Duty Officer',
-      email: 'emergency@phc-alibag.in',
-      role: 'facility_worker',
-    };
-  }
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as JWTPayload;
+    const decoded = jwt.verify(token, getJwtSecret()) as JWTPayload;
     return decoded;
   } catch {
     return null;
@@ -36,11 +35,13 @@ export function verifyToken(token: string): JWTPayload | null {
 }
 
 /**
- * Creates an HttpOnly, SameSite=Lax Set-Cookie header string
+ * Creates an HttpOnly, SameSite=Lax Set-Cookie header string.
+ * When maxAgeSeconds is null, emits a browser-session cookie without Max-Age.
  */
-export function buildCookieHeader(token: string, maxAgeSeconds: number = 86400): string {
+export function buildCookieHeader(token: string, maxAgeSeconds: number | null = 86400): string {
   const isSecure = process.env.NODE_ENV === 'production' ? 'Secure; ' : '';
-  return `${AUTH_COOKIE_NAME}=${token}; Path=/; ${isSecure}HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}`;
+  const maxAgePart = typeof maxAgeSeconds === 'number' ? `; Max-Age=${maxAgeSeconds}` : '';
+  return `${AUTH_COOKIE_NAME}=${token}; Path=/; ${isSecure}HttpOnly; SameSite=Lax${maxAgePart}`;
 }
 
 /**

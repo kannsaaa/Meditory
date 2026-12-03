@@ -26,6 +26,7 @@
     "aws-cdk-lib": "^2.140.0",
     "bcryptjs": "^2.4.3",
     "constructs": "^10.3.0",
+    "dotenv": "^18.0.10",
     "jsonwebtoken": "^9.0.2",
     "nodemailer": "^10.0.10"
   },

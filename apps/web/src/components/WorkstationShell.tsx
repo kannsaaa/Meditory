@@ -20,7 +20,7 @@ import {
   PhoneCall,
   Loader2,
 } from 'lucide-react';
-import { api, clearStoredSession, getStoredToken } from '@/lib/api-client';
+import { api, clearStoredSession, ensureTerminalSession } from '@/lib/api-client';
 import StockAlertSystem from '@/components/StockAlertSystem';
 import TransferRequisitionsDesk from '@/components/TransferRequisitionsDesk';
 import NetworkStatusBanner from '@/components/NetworkStatusBanner';
@@ -44,8 +44,8 @@ export default function WorkstationShell({
   const pathname = usePathname();
   const router = useRouter();
 
-  const [workerName, setWorkerName] = useState('Dr. Rahul Sharma');
-  const [facilityName, setFacilityName] = useState('Alibag Primary Health Centre (PHC)');
+  const [workerName, setWorkerName] = useState('Duty Medical Officer');
+  const [facilityName, setFacilityName] = useState('Health Facility');
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [isTransfersOpen, setIsTransfersOpen] = useState(false);
   const [isDirectoryOpen, setIsDirectoryOpen] = useState(false);
@@ -88,13 +88,7 @@ export default function WorkstationShell({
   }, []);
 
   useEffect(() => {
-    // Auth Guard: strictly verify active session; redirect unauthenticated users to /login
-    const token = getStoredToken();
-    if (!token) {
-      clearStoredSession();
-      router.replace('/login');
-      return;
-    }
+    let active = true;
 
     // Hydrate cached user/facility immediately if available
     try {
@@ -112,22 +106,38 @@ export default function WorkstationShell({
       // fallback to pre-seeded defaults
     }
 
-    api
-      .get('/api/auth/me')
-      .then((data) => {
-        if (!data?.user) {
-          clearStoredSession();
-          router.replace('/login');
-        } else {
-          if (data.user?.name) setWorkerName(data.user.name);
-          if (data.facility?.name) setFacilityName(data.facility.name);
-          setIsCheckingAuth(false);
-        }
-      })
-      .catch(() => {
+    // Auth Guard: verify active session via stored JWT or HttpOnly cookie recovery
+    ensureTerminalSession().then((token) => {
+      if (!active) return;
+      if (!token) {
         clearStoredSession();
         router.replace('/login');
-      });
+        return;
+      }
+
+      api
+        .get('/api/auth/me')
+        .then((data) => {
+          if (!active) return;
+          if (!data?.user) {
+            clearStoredSession();
+            router.replace('/login');
+          } else {
+            if (data.user?.name) setWorkerName(data.user.name);
+            if (data.facility?.name) setFacilityName(data.facility.name);
+            setIsCheckingAuth(false);
+          }
+        })
+        .catch(() => {
+          if (!active) return;
+          clearStoredSession();
+          router.replace('/login');
+        });
+    });
+
+    return () => {
+      active = false;
+    };
   }, [router]);
 
   const handleSignOut = async () => {

@@ -85,6 +85,20 @@ export async function getNearbyClinics(): Promise<NearbyClinic[]> {
   return [];
 }
 
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(R * c * 10) / 10;
+}
+
 /**
  * Fetch and refresh nearby clinics list from API, persisting to IndexedDB
  */
@@ -100,7 +114,22 @@ export async function fetchAndCacheNearbyClinics(): Promise<NearbyClinic[]> {
     }>('/api/clinic/doctors');
 
     if (res && res.facilities && Array.isArray(res.facilities)) {
-      const apiClinics: NearbyClinic[] = res.facilities.map((f, index) => {
+      const originLat = Number(res.currentFacility?.latitude);
+      const originLon = Number(res.currentFacility?.longitude);
+      const hasOriginCoords = Number.isFinite(originLat) && Number.isFinite(originLon);
+
+      const apiClinics: NearbyClinic[] = res.facilities.map((f) => {
+        const destLat = Number(f.latitude);
+        const destLon = Number(f.longitude);
+        const hasDestCoords = Number.isFinite(destLat) && Number.isFinite(destLon);
+
+        let distanceLabel = 'Distance unavailable';
+        if (f.isCurrent) {
+          distanceLabel = 'Current Clinic (0 km)';
+        } else if (hasOriginCoords && hasDestCoords) {
+          distanceLabel = `${haversineKm(originLat, originLon, destLat, destLon)} km away`;
+        }
+
         return {
           id: f.id,
           name: f.name,
@@ -109,9 +138,7 @@ export async function fetchAndCacheNearbyClinics(): Promise<NearbyClinic[]> {
           altPhone: f.altPhone,
           address: f.address || `${f.districtName || 'Raigad'} District`,
           taluka: f.taluka || f.districtName || 'Raigad',
-          distance: f.isCurrent
-            ? 'Current Clinic (0 km)'
-            : `${12 + index * 10} km away`,
+          distance: distanceLabel,
           isCurrent: Boolean(f.isCurrent),
         };
       });

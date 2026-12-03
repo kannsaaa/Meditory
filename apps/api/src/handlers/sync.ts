@@ -11,13 +11,13 @@ import {
   InventoryItem,
   AuditLogEntry,
 } from '@meditory/shared';
-import { docClient } from '../shared/ddb.js';
+import { docClient, nextUniqueAuditTimestamp, getLatestAuditHash, signAuditEntry } from '../shared/ddb.js';
 import { getAuthenticatedSession } from '../authorizer/index.js';
 import { successResponse, badRequest, unauthorized } from '../shared/response.js';
 
 function computeStockStatus(quantity: number, threshold: number): StockStatus {
   if (quantity <= 0) return STOCK_STATUS.OUT_OF_STOCK;
-  if (quantity < threshold) return STOCK_STATUS.LOW_STOCK;
+  if (quantity <= threshold) return STOCK_STATUS.LOW_STOCK;
   return STOCK_STATUS.IN_STOCK;
 }
 
@@ -69,7 +69,8 @@ export async function syncBatchHandler(event: APIGatewayProxyEventV2) {
     }
   }
 
-  // 2. Process each queued offline action sequentially
+  // 2. Process each queued offline action sequentially (chaining SHA-256 audit digests)
+  let latestChainHash = await getLatestAuditHash(facilityId);
   for (const item of actions) {
     const { clientActionId, action, drugId, quantity } = item;
 
@@ -98,6 +99,7 @@ export async function syncBatchHandler(event: APIGatewayProxyEventV2) {
     }
 
     const now = new Date().toISOString();
+    const auditTimestamp = nextUniqueAuditTimestamp();
     const qty = Math.floor(quantity);
 
     // Fetch current shelf record
@@ -133,23 +135,26 @@ export async function syncBatchHandler(event: APIGatewayProxyEventV2) {
           lastRestockedAt: now,
         };
 
-        const auditEntry = {
-          facilityId,
-          timestamp: now,
-          action: AUDIT_ACTION.RESTOCK,
-          delta: qty,
-          previousQuantity: 0,
-          newQuantity,
-          drugId,
-          drugName: rawItem.drugName || drugId,
-          workerId: session.userId,
-          workerName: session.name,
-          dispensedTo: item.dispensedTo || 'Offline Queue Restock Intake',
-          notes: item.notes ? `${item.notes} [Synced from Offline Queue]` : '[Synced from Offline Queue]',
-          batchNumber: item.batchNumber || undefined,
-          clientActionId,
-          clientTimestamp: item.timestamp,
-        };
+        const auditEntry = signAuditEntry(
+          {
+            facilityId,
+            timestamp: auditTimestamp,
+            action: AUDIT_ACTION.RESTOCK,
+            delta: qty,
+            previousQuantity: 0,
+            newQuantity,
+            drugId,
+            drugName: rawItem.drugName || drugId,
+            workerId: session.userId,
+            workerName: session.name,
+            dispensedTo: item.dispensedTo || 'Offline Queue Restock Intake',
+            notes: item.notes ? `${item.notes} [Synced from Offline Queue]` : '[Synced from Offline Queue]',
+            batchNumber: item.batchNumber || undefined,
+            clientActionId,
+            clientTimestamp: item.timestamp,
+          },
+          latestChainHash
+        );
 
         try {
           await docClient.send(
@@ -181,6 +186,7 @@ export async function syncBatchHandler(event: APIGatewayProxyEventV2) {
           continue;
         }
 
+        latestChainHash = auditEntry.sha256Hash;
         processedActionIds.add(clientActionId);
         syncedCount++;
         results.push({
@@ -237,24 +243,27 @@ export async function syncBatchHandler(event: APIGatewayProxyEventV2) {
       const newQuantity = previousQuantity - qty;
       const newStatus = computeStockStatus(newQuantity, shelfItem.threshold);
 
-      const auditEntry = {
-        facilityId,
-        timestamp: now,
-        action: AUDIT_ACTION.DISPENSE,
-        delta: -qty,
-        previousQuantity,
-        newQuantity,
-        drugId,
-        drugName: shelfItem.drugName,
-        workerId: session.userId,
-        workerName: session.name,
-        dispensedTo: rawDispensedTo || 'Authorized Clinic Network Requisition',
-        patientName: item.patientName,
-        notes: item.notes ? `${item.notes} [Synced from Offline Queue]` : '[Synced from Offline Queue]',
-        batchNumber: (shelfItem as unknown as { batchNumber?: string }).batchNumber || item.batchNumber || undefined,
-        clientActionId,
-        clientTimestamp: item.timestamp,
-      };
+      const auditEntry = signAuditEntry(
+        {
+          facilityId,
+          timestamp: auditTimestamp,
+          action: AUDIT_ACTION.DISPENSE,
+          delta: -qty,
+          previousQuantity,
+          newQuantity,
+          drugId,
+          drugName: shelfItem.drugName,
+          workerId: session.userId,
+          workerName: session.name,
+          dispensedTo: rawDispensedTo || 'Authorized Clinic Network Requisition',
+          patientName: item.patientName,
+          notes: item.notes ? `${item.notes} [Synced from Offline Queue]` : '[Synced from Offline Queue]',
+          batchNumber: (shelfItem as unknown as { batchNumber?: string }).batchNumber || item.batchNumber || undefined,
+          clientActionId,
+          clientTimestamp: item.timestamp,
+        },
+        latestChainHash
+      );
 
       try {
         await docClient.send(
@@ -295,6 +304,7 @@ export async function syncBatchHandler(event: APIGatewayProxyEventV2) {
         continue;
       }
 
+      latestChainHash = auditEntry.sha256Hash;
       processedActionIds.add(clientActionId);
       syncedCount++;
       results.push({
@@ -309,23 +319,26 @@ export async function syncBatchHandler(event: APIGatewayProxyEventV2) {
       const newQuantity = previousQuantity + qty;
       const newStatus = computeStockStatus(newQuantity, shelfItem.threshold);
 
-      const auditEntry = {
-        facilityId,
-        timestamp: now,
-        action: AUDIT_ACTION.RESTOCK,
-        delta: qty,
-        previousQuantity,
-        newQuantity,
-        drugId,
-        drugName: shelfItem.drugName,
-        workerId: session.userId,
-        workerName: session.name,
-        dispensedTo: item.dispensedTo || 'Offline Queue Restock',
-        notes: item.notes ? `${item.notes} [Synced from Offline Queue]` : '[Synced from Offline Queue]',
-        batchNumber: (shelfItem as unknown as { batchNumber?: string }).batchNumber || item.batchNumber || undefined,
-        clientActionId,
-        clientTimestamp: item.timestamp,
-      };
+      const auditEntry = signAuditEntry(
+        {
+          facilityId,
+          timestamp: auditTimestamp,
+          action: AUDIT_ACTION.RESTOCK,
+          delta: qty,
+          previousQuantity,
+          newQuantity,
+          drugId,
+          drugName: shelfItem.drugName,
+          workerId: session.userId,
+          workerName: session.name,
+          dispensedTo: item.dispensedTo || 'Offline Queue Restock',
+          notes: item.notes ? `${item.notes} [Synced from Offline Queue]` : '[Synced from Offline Queue]',
+          batchNumber: (shelfItem as unknown as { batchNumber?: string }).batchNumber || item.batchNumber || undefined,
+          clientActionId,
+          clientTimestamp: item.timestamp,
+        },
+        latestChainHash
+      );
 
       try {
         await docClient.send(
@@ -365,6 +378,7 @@ export async function syncBatchHandler(event: APIGatewayProxyEventV2) {
         continue;
       }
 
+      latestChainHash = auditEntry.sha256Hash;
       processedActionIds.add(clientActionId);
       syncedCount++;
       results.push({

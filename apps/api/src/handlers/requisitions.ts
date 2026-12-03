@@ -16,13 +16,13 @@ import {
   Facility,
   InventoryItem,
 } from '@meditory/shared';
-import { docClient } from '../shared/ddb.js';
+import { docClient, nextUniqueAuditTimestamp, getLatestAuditHash, signAuditEntry } from '../shared/ddb.js';
 import { getAuthenticatedSession, enforceClinicScope } from '../authorizer/index.js';
 import { successResponse, badRequest, unauthorized, forbidden, notFound } from '../shared/response.js';
 
 function computeStockStatus(quantity: number, threshold: number): StockStatus {
   if (quantity <= 0) return STOCK_STATUS.OUT_OF_STOCK;
-  if (quantity < threshold) return STOCK_STATUS.LOW_STOCK;
+  if (quantity <= threshold) return STOCK_STATUS.LOW_STOCK;
   return STOCK_STATUS.IN_STOCK;
 }
 
@@ -391,23 +391,28 @@ export async function handshakeDispenseHandler(event: APIGatewayProxyEventV2) {
   const newDonorQuantity = previousQuantity - requisition.quantity;
   const newStatus = computeStockStatus(newDonorQuantity, currentItem.threshold);
   const now = new Date().toISOString();
+  const auditTimestamp = nextUniqueAuditTimestamp();
 
-  // 5. Prepare audit log entry and updated requisition object
-  const auditEntry = {
-    facilityId: session.facilityId,
-    timestamp: now,
-    action: AUDIT_ACTION.DISPENSE,
-    delta: -requisition.quantity,
-    previousQuantity,
-    newQuantity: newDonorQuantity,
-    drugId: requisition.drugId,
-    drugName: requisition.drugName,
-    workerId: session.userId,
-    workerName: session.name,
-    dispensedTo: `Inter-Clinic Transfer: Handshake verified to ${requisition.requesterFacilityName}`,
-    notes: `Transfer Requisition ${requisition.id}. Transport Handshake PIN verified.`,
-    batchNumber: (currentItem as unknown as { batchNumber?: string }).batchNumber || undefined,
-  };
+  // 5. Prepare SHA-256 signed audit log entry and updated requisition object
+  const donorPrevHash = await getLatestAuditHash(session.facilityId);
+  const auditEntry = signAuditEntry(
+    {
+      facilityId: session.facilityId,
+      timestamp: auditTimestamp,
+      action: AUDIT_ACTION.DISPENSE,
+      delta: -requisition.quantity,
+      previousQuantity,
+      newQuantity: newDonorQuantity,
+      drugId: requisition.drugId,
+      drugName: requisition.drugName,
+      workerId: session.userId,
+      workerName: session.name,
+      dispensedTo: `Inter-Clinic Transfer: Handshake verified to ${requisition.requesterFacilityName}`,
+      notes: `Transfer Requisition ${requisition.id}. Transport Handshake PIN verified.`,
+      batchNumber: (currentItem as unknown as { batchNumber?: string }).batchNumber || undefined,
+    },
+    donorPrevHash
+  );
 
   requisition.status = REQUISITION_STATUS.IN_TRANSIT;
   requisition.dispensedAt = now;
@@ -541,21 +546,26 @@ export async function confirmIntakeHandler(event: APIGatewayProxyEventV2) {
     newStatus = computeStockStatus(newLocalQuantity, currentItem.threshold);
   }
 
-  // 4. Prepare audit log entry and updated requisition object
-  const auditEntry = {
-    facilityId: session.facilityId,
-    timestamp: now,
-    action: AUDIT_ACTION.RESTOCK,
-    delta: requisition.quantity,
-    previousQuantity,
-    newQuantity: newLocalQuantity,
-    drugId: requisition.drugId,
-    drugName: requisition.drugName,
-    workerId: session.userId,
-    workerName: session.name,
-    dispensedTo: `Inter-Clinic Intake Received from ${requisition.donorFacilityName}`,
-    notes: `Transfer Requisition ${requisition.id} successfully received and verified on shelf.`,
-  };
+  // 4. Prepare SHA-256 signed audit log entry and updated requisition object
+  const auditTimestamp = nextUniqueAuditTimestamp();
+  const intakePrevHash = await getLatestAuditHash(session.facilityId);
+  const auditEntry = signAuditEntry(
+    {
+      facilityId: session.facilityId,
+      timestamp: auditTimestamp,
+      action: AUDIT_ACTION.RESTOCK,
+      delta: requisition.quantity,
+      previousQuantity,
+      newQuantity: newLocalQuantity,
+      drugId: requisition.drugId,
+      drugName: requisition.drugName,
+      workerId: session.userId,
+      workerName: session.name,
+      dispensedTo: `Inter-Clinic Intake Received from ${requisition.donorFacilityName}`,
+      notes: `Transfer Requisition ${requisition.id} successfully received and verified on shelf.`,
+    },
+    intakePrevHash
+  );
 
   requisition.status = REQUISITION_STATUS.COMPLETED;
   requisition.completedAt = now;

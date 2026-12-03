@@ -78,6 +78,8 @@ export async function doctorsHandler(event: APIGatewayProxyEventV2) {
     address: f.address || `${f.districtName || 'Raigad'} District`,
     districtName: f.districtName || 'Raigad',
     phone: f.phone || f.leadDoctorPhone || '+91 2141 222045',
+    latitude: f.latitude,
+    longitude: f.longitude,
     approvalStatus: f.approvalStatus || 'APPROVED',
     isCurrent: f.id === currentFacility.id,
   }));
@@ -136,6 +138,8 @@ export async function doctorsHandler(event: APIGatewayProxyEventV2) {
       districtName: currentFacility.districtName,
       phone: currentFacility.phone || (currentFacility as any).leadDoctorPhone || '+91 2141 222045',
       type: currentFacility.type,
+      latitude: currentFacility.latitude,
+      longitude: currentFacility.longitude,
     },
     doctors: directoryEntries.length > 0 ? directoryEntries : clinicDoctors,
     facilityDoctors: clinicDoctors,

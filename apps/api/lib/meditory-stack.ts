@@ -166,6 +166,13 @@ export class MeditoryStack extends cdk.Stack {
       description: 'Meditory Clinic Audit Trail query handler',
     });
 
+    const auditVerifyFn = new nodejs.NodejsFunction(this, 'AuditVerifyHandler', {
+      ...commonLambdaProps,
+      entry: path.join(handlersDir, 'audit.ts'),
+      handler: 'verifyAuditChainHandler',
+      description: 'Meditory Clinic Audit SHA-256 chain verification handler',
+    });
+
     // 3.7 Inter-Clinic Requisition Handlers (Two-Way Handshake)
     const requisitionFn = new nodejs.NodejsFunction(this, 'RequisitionHandler', {
       ...commonLambdaProps,
@@ -217,8 +224,11 @@ export class MeditoryStack extends cdk.Stack {
 
     inventoryTable.grantReadData(locatorFn);
     facilitiesTable.grantReadData(locatorFn);
+    workersTable.grantReadData(locatorFn);
 
     auditLogsTable.grantReadData(auditFn);
+    inventoryTable.grantReadData(auditFn);
+    auditLogsTable.grantReadData(auditVerifyFn);
 
     requisitionsTable.grantReadWriteData(requisitionFn);
     inventoryTable.grantReadWriteData(requisitionFn);
@@ -269,6 +279,7 @@ export class MeditoryStack extends cdk.Stack {
     const restockIntegration = new HttpLambdaIntegration('RestockIntegration', restockFn);
     const locatorIntegration = new HttpLambdaIntegration('LocatorIntegration', locatorFn);
     const auditIntegration = new HttpLambdaIntegration('AuditIntegration', auditFn);
+    const auditVerifyIntegration = new HttpLambdaIntegration('AuditVerifyIntegration', auditVerifyFn);
     const requisitionIntegration = new HttpLambdaIntegration('RequisitionIntegration', requisitionFn);
     const doctorsIntegration = new HttpLambdaIntegration('DoctorsIntegration', doctorsFn);
     const syncIntegration = new HttpLambdaIntegration('SyncIntegration', syncFn);
@@ -283,6 +294,7 @@ export class MeditoryStack extends cdk.Stack {
       { path: '/clinic/dispense', method: apigwv2.HttpMethod.POST, integration: dispenseIntegration },
       { path: '/clinic/restock', method: apigwv2.HttpMethod.POST, integration: restockIntegration },
       { path: '/clinic/audit', method: apigwv2.HttpMethod.GET, integration: auditIntegration },
+      { path: '/clinic/audit/verify', method: apigwv2.HttpMethod.GET, integration: auditVerifyIntegration },
       { path: '/clinic/doctors', method: apigwv2.HttpMethod.GET, integration: doctorsIntegration },
       { path: '/clinic/sync-batch', method: apigwv2.HttpMethod.POST, integration: syncIntegration },
       { path: '/network/stock-locator', method: apigwv2.HttpMethod.GET, integration: locatorIntegration },

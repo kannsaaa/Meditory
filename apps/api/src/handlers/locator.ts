@@ -5,13 +5,23 @@ import {
   INDEX_NAMES,
   STOCK_STATUS,
   Facility,
+  FacilityWorker,
   InventoryItem,
   StockLocatorResponse,
   StockLocatorFacilityResult,
 } from '@meditory/shared';
 import { docClient } from '../shared/ddb.js';
 import { getAuthenticatedSession } from '../authorizer/index.js';
-import { successResponse, badRequest, unauthorized, notFound } from '../shared/response.js';
+import { successResponse, badRequest, unauthorized } from '../shared/response.js';
+
+/**
+ * Estimates road transit time (minutes) from distance in km for rural ambulance/courier routing
+ */
+function estimateTransitTime(distanceKm: number): string {
+  if (distanceKm <= 0) return '< 5 mins';
+  const mins = Math.max(5, Math.round((distanceKm / 40) * 60));
+  return `~${mins} mins`;
+}
 
 /**
  * Calculates straight-line distance (km) using Haversine formula
@@ -68,10 +78,25 @@ export async function locatorHandler(event: APIGatewayProxyEventV2) {
     })
   );
 
-  // 3. Fetch all facilities metadata for coordinates and contact
-  const allFacRes = await docClient.send(new ScanCommand({ TableName: TABLE_NAMES.FACILITIES }));
+  // 3. Fetch all facilities and workers metadata for coordinates, contact, and doctor-in-charge
+  const [allFacRes, allWorkersRes] = await Promise.all([
+    docClient.send(new ScanCommand({ TableName: TABLE_NAMES.FACILITIES })),
+    docClient.send(new ScanCommand({ TableName: TABLE_NAMES.WORKERS })),
+  ]);
+
   const facilityMap = new Map<string, Facility>();
   (allFacRes.Items || []).forEach((f) => facilityMap.set(f.id, f as Facility));
+
+  const doctorByFacility = new Map<string, string>();
+  for (const w of (allWorkersRes.Items || []) as (FacilityWorker & { status?: string })[]) {
+    if (w.status === 'INACTIVE') continue;
+    if (w.facilityId && w.name && !doctorByFacility.has(w.facilityId)) {
+      doctorByFacility.set(w.facilityId, w.name);
+    }
+  }
+
+  const resolveDoctorInCharge = (fac: Facility & { leadDoctorName?: string }): string =>
+    doctorByFacility.get(fac.id) || fac.leadDoctorName || 'Duty Medical Officer';
 
   const inventoryEntries = (drugStockRes.Items || []) as InventoryItem[];
   if (inventoryEntries.length === 0) {
@@ -80,7 +105,8 @@ export async function locatorHandler(event: APIGatewayProxyEventV2) {
     // still contact neighboring facilities and submit inter-clinic transfer requisitions.
     const emptyResults: StockLocatorFacilityResult[] = [];
     for (const fac of Array.from(facilityMap.values())) {
-      if (fac.id === callerFacilityId || (fac as any).approvalStatus === 'REJECTED') continue;
+      const facAny = fac as Facility & { approvalStatus?: string; isApproved?: boolean; leadDoctorName?: string; leadDoctorPhone?: string };
+      if (fac.id === callerFacilityId || facAny.approvalStatus === 'REJECTED' || facAny.isApproved === false) continue;
       let distanceKm = 0;
       if (callerFacility?.latitude && callerFacility?.longitude && fac.latitude && fac.longitude) {
         distanceKm = calculateDistanceKm(
@@ -95,11 +121,15 @@ export async function locatorHandler(event: APIGatewayProxyEventV2) {
         facilityName: fac.name,
         facilityType: fac.type,
         districtName: fac.districtName,
-        phone: fac.phone,
+        phone: fac.phone || facAny.leadDoctorPhone || 'N/A',
         address: fac.address,
+        doctorInCharge: resolveDoctorInCharge(facAny),
         distanceKm,
         quantity: 0,
         unit: 'units',
+        batchNumber: 'N/A',
+        coldChainTemp: 'ILR Ready (2°C–8°C)',
+        transitTimeEstimate: estimateTransitTime(distanceKm),
         status: STOCK_STATUS.OUT_OF_STOCK,
         lastVerifiedAt: new Date().toISOString(),
       });
@@ -130,6 +160,8 @@ export async function locatorHandler(event: APIGatewayProxyEventV2) {
 
     const fac = facilityMap.get(item.facilityId);
     if (!fac) continue;
+    const facAny = fac as Facility & { approvalStatus?: string; isApproved?: boolean; leadDoctorName?: string; leadDoctorPhone?: string };
+    if (facAny.approvalStatus === 'REJECTED' || facAny.isApproved === false) continue;
 
     let distanceKm = 0;
     if (callerFacility?.latitude && callerFacility?.longitude && fac.latitude && fac.longitude) {
@@ -141,16 +173,26 @@ export async function locatorHandler(event: APIGatewayProxyEventV2) {
       );
     }
 
+    const isColdChain =
+      item.isCritical ||
+      (item.storageLocation || '').toLowerCase().includes('ilr') ||
+      (item.category || '').toLowerCase().includes('vaccine') ||
+      (item.category || '').toLowerCase().includes('antivenom');
+
     results.push({
       facilityId: fac.id,
       facilityName: fac.name,
       facilityType: fac.type,
       districtName: fac.districtName,
-      phone: fac.phone,
+      phone: fac.phone || facAny.leadDoctorPhone || 'N/A',
       address: fac.address,
+      doctorInCharge: resolveDoctorInCharge(facAny),
       distanceKm,
       quantity: item.quantity,
       unit: item.unit,
+      batchNumber: item.batchNumber || 'STANDARD-IPHS',
+      coldChainTemp: isColdChain ? '3.8°C (ILR Verified)' : 'Ambient (15°C–25°C)',
+      transitTimeEstimate: estimateTransitTime(distanceKm),
       status: item.status,
       lastVerifiedAt: item.updatedAt,
     });

@@ -21,6 +21,7 @@ import {
   ChevronRight,
   Info,
 } from 'lucide-react';
+import type { StockLocatorFacilityResult, StockLocatorResponse } from '@meditory/shared';
 import { api } from '@/lib/api-client';
 
 export interface AlertDrugItem {
@@ -52,7 +53,10 @@ export default function StockAlertSystem({ triggerClassName }: StockAlertSystemP
   const [mounted, setMounted] = useState(false);
   const [items, setItems] = useState<AlertDrugItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [facilityName, setFacilityName] = useState('Alibag Primary Health Centre');
+  const [facilityName, setFacilityName] = useState('Clinic Facility');
+  const [nearestStockByDrug, setNearestStockByDrug] = useState<
+    Record<string, StockLocatorFacilityResult | null | 'loading'>
+  >({});
 
   // Modal / Drawer state
   const [isAlertDrawerOpen, setIsAlertDrawerOpen] = useState(false);
@@ -97,9 +101,15 @@ export default function StockAlertSystem({ triggerClassName }: StockAlertSystemP
       setActiveTab('all');
     };
 
+    const handleInventorySynced = () => {
+      fetchInventory();
+    };
+
     window.addEventListener('open-stock-alert-center', handleOpenAlertCenter);
+    window.addEventListener('meditory:inventory-synced', handleInventorySynced);
     return () => {
       window.removeEventListener('open-stock-alert-center', handleOpenAlertCenter);
+      window.removeEventListener('meditory:inventory-synced', handleInventorySynced);
     };
   }, [fetchInventory]);
 
@@ -120,12 +130,54 @@ export default function StockAlertSystem({ triggerClassName }: StockAlertSystemP
 
   // Auto-notification on initial app open:
   // Whenever inventory loads, if there are IMPORTANT medicines that are missing,
-  // trigger the emergency notification automatically!
+  // trigger the emergency notification automatically and fetch live nearest-facility stock!
   useEffect(() => {
     if (!loading && importantDepletedItems.length > 0 && !autoNoticeDismissed) {
       setIsAutoNoticeOpen(true);
     }
   }, [loading, importantDepletedItems.length, autoNoticeDismissed]);
+
+  const importantDepletedKey = importantDepletedItems.map((d) => d.drugId).join(',');
+
+  useEffect(() => {
+    if (loading || !importantDepletedKey) return;
+
+    let cancelled = false;
+    const drugIds = importantDepletedKey.split(',').filter(Boolean);
+
+    setNearestStockByDrug((prev) => {
+      const next = { ...prev };
+      for (const id of drugIds) {
+        if (!(id in next)) next[id] = 'loading';
+      }
+      return next;
+    });
+
+    Promise.all(
+      drugIds.map(async (drugId) => {
+        try {
+          const data = await api.get<StockLocatorResponse>(`/api/network/stock-locator?drugId=${drugId}`);
+          const best = (data?.results || []).find((r) => r.quantity > 0) || null;
+          return { drugId, best };
+        } catch {
+          return { drugId, best: null };
+        }
+      })
+    ).then((entries) => {
+      if (cancelled) return;
+      setNearestStockByDrug((prev) => {
+        const next = { ...prev };
+        for (const entry of entries) {
+          next[entry.drugId] = entry.best;
+        }
+        return next;
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loading, importantDepletedKey]);
 
   const handleDismissAutoNotice = () => {
     setIsAutoNoticeOpen(false);
@@ -273,9 +325,28 @@ export default function StockAlertSystem({ triggerClassName }: StockAlertSystemP
                     <div className="p-2 rounded-lg bg-white border border-rose-200/60 text-[11px] text-slate-700 flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 text-slate-800 truncate">
                         <Building2 className="w-3.5 h-3.5 text-teal-600 shrink-0" />
-                        <span className="truncate">
-                          <strong>Pen CHC</strong> has <strong>25 vials</strong> (14 km away)
-                        </span>
+                        {(() => {
+                          const nearest = nearestStockByDrug[drug.drugId];
+                          if (nearest === 'loading' || nearest === undefined) {
+                            return <span className="truncate text-slate-500">Checking neighboring clinics...</span>;
+                          }
+                          if (nearest === null) {
+                            return (
+                              <span className="truncate text-slate-600">
+                                No nearby surplus stock reported — check Locator
+                              </span>
+                            );
+                          }
+                          return (
+                            <span className="truncate">
+                              <strong>{nearest.facilityName}</strong> has{' '}
+                              <strong>
+                                {nearest.quantity} {nearest.unit}
+                              </strong>{' '}
+                              ({nearest.distanceKm} km away)
+                            </span>
+                          );
+                        })()}
                       </div>
                       <Link
                         href={`/locator?drug=${drug.drugId}`}

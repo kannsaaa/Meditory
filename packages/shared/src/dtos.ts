@@ -16,6 +16,7 @@ export interface ApiErrorResponse {
 export interface LoginRequest {
   email: string;
   password: string;
+  rememberTerminal?: boolean;
 }
 
 export interface LoginResponse {
@@ -79,9 +80,31 @@ export interface RestockResponse {
 /**
  * Clinic Audit Trail DTOs
  */
+export interface AuditSummaryStats {
+  totalTransactions: number;
+  totalDispensedUnits: number;
+  routineDispensedUnits: number;
+  emergencyDispensedUnits: number;
+  totalRestockedUnits: number;
+  restockBatchCount: number;
+}
+
 export interface GetAuditLogsResponse {
   facilityId: string;
   logs: AuditLogEntry[];
+  nextCursor?: string | null;
+  hasMore?: boolean;
+  summary?: AuditSummaryStats;
+}
+
+export interface VerifyAuditChainResponse {
+  valid: boolean;
+  facilityId: string;
+  totalChecked: number;
+  verifiedCount: number;
+  tamperedCount: number;
+  tamperedEntries: Array<{ id?: string; timestamp: string; reason: string }>;
+  verifiedAt: string;
 }
 
 /**
@@ -94,9 +117,13 @@ export interface StockLocatorFacilityResult {
   districtName: string;
   phone: string;
   address: string;
+  doctorInCharge: string;
   distanceKm: number;
   quantity: number;
   unit: string;
+  batchNumber: string;
+  coldChainTemp: string;
+  transitTimeEstimate: string;
   status: StockStatus;
   lastVerifiedAt: string;
 }

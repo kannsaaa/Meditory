@@ -4,7 +4,7 @@ import { inventoryHandler } from './handlers/inventory.js';
 import { dispenseHandler } from './handlers/dispense.js';
 import { restockHandler } from './handlers/restock.js';
 import { locatorHandler } from './handlers/locator.js';
-import { auditHandler } from './handlers/audit.js';
+import { auditHandler, verifyAuditChainHandler } from './handlers/audit.js';
 import {
   createRequisitionHandler,
   getRequisitionsHandler,
@@ -259,7 +259,7 @@ async function runTests() {
   assert(restockRes.statusCode === 200, 'Restock (+50) returns HTTP 200');
   assert(restockData.newQuantity === 485, 'Stock increased by 50 (435 -> 485)');
 
-  // Test 4.2: Audit Trail Timeline
+  // Test 4.2: Audit Trail Timeline, SHA-256 Digests, Filtering & Chain Verification
   const auditEvent = createMockEvent({
     method: 'GET',
     path: '/clinic/audit',
@@ -270,6 +270,32 @@ async function runTests() {
   assert(auditRes.statusCode === 200, 'GET /clinic/audit returns HTTP 200');
   assert(auditData.logs.length >= 2, 'Audit log contains recent dispense and restock events');
   assert(auditData.logs[0].action === 'RESTOCK', 'Most recent audit log is the restock event');
+  assert(Boolean(auditData.logs[0].sha256Hash), 'Audit log entries include real SHA-256 digest');
+  assert(Boolean(auditData.summary && auditData.summary.totalTransactions >= 2), 'Audit response includes summary KPI stats');
+
+  const filteredAuditEvent = createMockEvent({
+    method: 'GET',
+    path: '/clinic/audit',
+    headers: { authorization: `Bearer ${token}` },
+    queryStringParameters: { type: 'DISPENSE', limit: '2' },
+  });
+  const filteredAuditRes = await auditHandler(filteredAuditEvent);
+  const filteredAuditData = JSON.parse(filteredAuditRes.body);
+  assert(filteredAuditRes.statusCode === 200, 'Filtered GET /clinic/audit?type=DISPENSE&limit=2 returns HTTP 200');
+  assert(
+    filteredAuditData.logs.length === 2 && filteredAuditData.logs.every((l: any) => l.action === 'DISPENSE'),
+    'Audit filter returns only DISPENSE records respecting limit'
+  );
+
+  const verifyAuditEvent = createMockEvent({
+    method: 'GET',
+    path: '/clinic/audit/verify',
+    headers: { authorization: `Bearer ${token}` },
+  });
+  const verifyAuditRes = await verifyAuditChainHandler(verifyAuditEvent);
+  const verifyAuditData = JSON.parse(verifyAuditRes.body);
+  assert(verifyAuditRes.statusCode === 200, 'GET /clinic/audit/verify returns HTTP 200');
+  assert(verifyAuditData.valid === true && verifyAuditData.tamperedCount === 0, 'SHA-256 audit hash chain validates cleanly with 0 tampered blocks');
 
   // --- 5. INTER-CLINIC EMERGENCY REFERRAL LOCATOR ---
   console.log(`\n[Group 5: Inter-Clinic Referral Locator]`);
@@ -288,6 +314,10 @@ async function runTests() {
   assert(locatorData.results.length >= 2, 'Returns 2 neighboring clinics with registered ASV data');
   assert(locatorData.results[0].facilityId === 'CHC-PEN-03', 'Top referral choice is Pen CHC (25 vials, IN_STOCK)');
   assert(locatorData.results[0].phone === '+91 2143 252030', 'Includes direct phone contact for emergency referral');
+  assert(Boolean(locatorData.results[0].doctorInCharge), 'Includes doctorInCharge metadata');
+  assert(Boolean(locatorData.results[0].coldChainTemp), 'Includes coldChainTemp metadata');
+  assert(Boolean(locatorData.results[0].transitTimeEstimate), 'Includes transitTimeEstimate metadata');
+  assert(Boolean(locatorData.results[0].batchNumber), 'Includes batchNumber metadata');
 
   // --- 6. TWO-WAY HANDSHAKE INTER-CLINIC REQUISITION PROTOCOL ---
   console.log(`\n[Group 6: Two-Way Handshake Inter-Clinic Requisitions]`);
@@ -477,7 +507,7 @@ async function runTests() {
   assert(conflictRes.statusCode === 200, 'Batch with conflicting action returns HTTP 200');
   assert(conflictData.results[0].success === false, 'Conflicting dispense was cleanly rejected with error');
 
-  // Test 7.4: Emergency override token allows sync without 401
+  // Test 7.4: Removed emergency_override_token backdoor is strictly rejected with 401
   const emergencySyncEvent = createMockEvent({
     method: 'POST',
     path: '/clinic/sync-batch',
@@ -496,9 +526,7 @@ async function runTests() {
     },
   });
   const emergencyRes = await syncBatchHandler(emergencySyncEvent);
-  const emergencyData = JSON.parse(emergencyRes.body);
-  assert(emergencyRes.statusCode === 200, 'Emergency override batch sync returns HTTP 200 (not 401)');
-  assert(emergencyData.syncedCount === 1, 'Emergency queued action was synchronized');
+  assert(emergencyRes.statusCode === 401, 'Emergency override backdoor token is rejected with HTTP 401 Unauthorized');
 
   // =========================================================================
   // Group 8: Emergency Doctor & Clinic Phone Directory
@@ -526,6 +554,7 @@ async function runTests() {
   const docData = JSON.parse(docRes.body);
   assert(docRes.statusCode === 200, 'Authenticated GET /clinic/doctors returns HTTP 200');
   assert(docData.currentFacility.name.includes('Alibag'), 'Identifies current logged-in facility');
+  assert(typeof docData.currentFacility.latitude === 'number' && typeof docData.currentFacility.longitude === 'number', 'Includes currentFacility GPS coordinates for Haversine calculations');
   assert(docData.facilities.length >= 3, 'Returns registered network health facilities');
   assert(Array.isArray(docData.directory), 'Returns complete district directory array');
   assert(docData.directory.length >= 7, 'District directory contains medical staff across facilities');

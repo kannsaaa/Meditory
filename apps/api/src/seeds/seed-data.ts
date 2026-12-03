@@ -3,16 +3,15 @@ import { PutCommand, ScanCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
 import {
   TABLE_NAMES,
   STOCK_STATUS,
-  DRUG_TIER,
   FACILITY_TYPE,
   AUDIT_ACTION,
+  CANONICAL_DRUG_CATALOG,
   Facility,
-  FacilityWorker,
   InventoryItem,
   MasterDrug,
   StockStatus,
 } from '@meditory/shared';
-import { docClient, ensureTablesExist, isLocal, localEndpoint } from '../shared/ddb.js';
+import { docClient, ensureTablesExist, isLocal, localEndpoint, signAuditEntry } from '../shared/ddb.js';
 
 const SEED_PASSWORD = 'Password@123';
 const hashedPassword = bcrypt.hashSync(SEED_PASSWORD, 10);
@@ -178,70 +177,9 @@ export const SEED_WORKERS = [
 ];
 
 /**
- * 3. Master Medicines Catalog
+ * 3. Master Medicines Catalog (sourced from @meditory/shared)
  */
-export const SEED_DRUGS: MasterDrug[] = [
-  {
-    id: 'DRUG-ASV-01',
-    genericName: 'Polyvalent Anti-Snake Venom Serum',
-    commonNames: ['Anti-Snake Venom', 'ASV', 'Snakebite injection'],
-    category: 'Antidotes & Antivenoms',
-    form: '10ml Injection Vial',
-    tier: DRUG_TIER.EMERGENCY,
-    isCritical: true,
-    defaultThreshold: 5,
-  },
-  {
-    id: 'DRUG-ARV-02',
-    genericName: 'Anti-Rabies Vaccine (Purified Chick Embryo)',
-    commonNames: ['Anti-Rabies Vaccine', 'ARV', 'Dog bite vaccine'],
-    category: 'Vaccines & Immunoglobulins',
-    form: '1ml Injection Vial',
-    tier: DRUG_TIER.EMERGENCY,
-    isCritical: true,
-    defaultThreshold: 10,
-  },
-  {
-    id: 'DRUG-ADR-05',
-    genericName: 'Adrenaline Injection (1:1000)',
-    commonNames: ['Adrenaline', 'Epinephrine'],
-    category: 'Cardiovascular & Anaphylaxis',
-    form: '1mg/ml Ampoule',
-    tier: DRUG_TIER.EMERGENCY,
-    isCritical: true,
-    defaultThreshold: 5,
-  },
-  {
-    id: 'DRUG-ORS-03',
-    genericName: 'Oral Rehydration Salts (WHO Formula)',
-    commonNames: ['ORS', 'Electral'],
-    category: 'Electrolytes & Fluids',
-    form: '20.5g Powder Packet',
-    tier: DRUG_TIER.ESSENTIAL,
-    isCritical: false,
-    defaultThreshold: 50,
-  },
-  {
-    id: 'DRUG-PCM-04',
-    genericName: 'Paracetamol Tablets',
-    commonNames: ['Paracetamol', 'PCM', 'Crocin'],
-    category: 'Analgesics & Antipyretics',
-    form: '500mg Tablet',
-    tier: DRUG_TIER.ESSENTIAL,
-    isCritical: false,
-    defaultThreshold: 100,
-  },
-  {
-    id: 'DRUG-AMX-06',
-    genericName: 'Amoxicillin Capsules',
-    commonNames: ['Amoxicillin', 'Mox'],
-    category: 'Antimicrobials',
-    form: '500mg Capsule',
-    tier: DRUG_TIER.ESSENTIAL,
-    isCritical: false,
-    defaultThreshold: 50,
-  },
-];
+export const SEED_DRUGS: MasterDrug[] = CANONICAL_DRUG_CATALOG;
 
 /**
  * 4. Realistic Inventory Distribution Across Clinics
@@ -274,7 +212,7 @@ const INVENTORY_MATRIX = [
 
 function calculateStatus(quantity: number, threshold: number): StockStatus {
   if (quantity <= 0) return STOCK_STATUS.OUT_OF_STOCK;
-  if (quantity < threshold) return STOCK_STATUS.LOW_STOCK;
+  if (quantity <= threshold) return STOCK_STATUS.LOW_STOCK;
   return STOCK_STATUS.IN_STOCK;
 }
 
@@ -302,6 +240,8 @@ export async function runSeed(): Promise<void> {
   // 3. Seed Inventories & Initial Audit Logs
   console.log(`[Seed] Seeding ${INVENTORY_MATRIX.length} Inventory Records into '${TABLE_NAMES.INVENTORY}'...`);
   const now = new Date().toISOString();
+  const initialAuditBaseMs = Date.now() - 2 * 60 * 60 * 1000;
+  let initialAuditOffset = 0;
 
   // Clear unseeded ephemeral inventory items ONLY for the 3 demo baseline facilities
   try {
@@ -318,6 +258,26 @@ export async function runSeed(): Promise<void> {
       }
     }
   } catch {}
+
+  // Clear previous audit logs for the 3 demo baseline facilities so repeated seeds keep a clean hash chain
+  try {
+    const existingAudits = await docClient.send(new ScanCommand({ TableName: TABLE_NAMES.AUDIT_LOGS }));
+    if (existingAudits.Items) {
+      const demoFacilityIds = new Set(['PHC-ALIBAG-01', 'PHC-VADKHAL-02', 'CHC-PEN-03']);
+      for (const item of existingAudits.Items) {
+        if (demoFacilityIds.has(item.facilityId)) {
+          await docClient.send(
+            new DeleteCommand({
+              TableName: TABLE_NAMES.AUDIT_LOGS,
+              Key: { facilityId: item.facilityId, timestamp: item.timestamp },
+            })
+          );
+        }
+      }
+    }
+  } catch {}
+
+  const lastHashByFacility = new Map<string, string>();
 
   for (const inv of INVENTORY_MATRIX) {
     const drugMeta = SEED_DRUGS.find((d) => d.id === inv.drugId)!;
@@ -342,34 +302,49 @@ export async function runSeed(): Promise<void> {
 
     await docClient.send(new PutCommand({ TableName: TABLE_NAMES.INVENTORY, Item: inventoryItem }));
 
-    // Create an initial audit log entry
-    const auditItem = {
-      facilityId: inv.facilityId,
-      timestamp: now,
-      action: AUDIT_ACTION.RESTOCK,
-      delta: inv.quantity,
-      previousQuantity: 0,
-      newQuantity: inv.quantity,
-      drugId: inv.drugId,
-      drugName: drugMeta.commonNames[0],
-      workerId: 'SYSTEM_INIT',
-      workerName: 'District Supply Onboarding',
-      dispensedTo: 'Raigad District Medical Depot (Initial Allocation)',
-      batchNumber: 'LOT-2026-01',
-    };
+    // Account for pre-seeded sample dispenses at Alibag PHC so initial allocation + dispenses = current shelf count
+    const preDispensedOffset =
+      inv.facilityId === 'PHC-ALIBAG-01' && inv.drugId === 'DRUG-PCM-04'
+        ? 10
+        : inv.facilityId === 'PHC-ALIBAG-01' && inv.drugId === 'DRUG-ARV-02'
+        ? 1
+        : 0;
+    const initialAllocationQty = inv.quantity + preDispensedOffset;
+
+    // Create a unique-timestamp, SHA-256 signed initial audit log entry
+    const auditTimestamp = new Date(initialAuditBaseMs + initialAuditOffset++ * 1000).toISOString();
+    const prevHash = lastHashByFacility.get(inv.facilityId) || 'GENESIS';
+    const auditItem = signAuditEntry(
+      {
+        facilityId: inv.facilityId,
+        timestamp: auditTimestamp,
+        action: AUDIT_ACTION.RESTOCK,
+        delta: initialAllocationQty,
+        previousQuantity: 0,
+        newQuantity: initialAllocationQty,
+        drugId: inv.drugId,
+        drugName: drugMeta.commonNames[0],
+        workerId: 'SYSTEM_INIT',
+        workerName: 'District Supply Onboarding',
+        dispensedTo: 'Raigad District Medical Depot (Initial Allocation)',
+        batchNumber: 'LOT-2026-01',
+      },
+      prevHash
+    );
+    lastHashByFacility.set(inv.facilityId, auditItem.sha256Hash);
 
     await docClient.send(new PutCommand({ TableName: TABLE_NAMES.AUDIT_LOGS, Item: auditItem }));
   }
 
-  // Pre-seed a few realistic patient dispenses for Alibag PHC audit trail
-  const sampleDispenses = [
+  // Pre-seed a few realistic patient dispenses for Alibag PHC audit trail (reconciles cleanly with INVENTORY_MATRIX)
+  const sampleDispensesRaw = [
     {
       facilityId: 'PHC-ALIBAG-01',
       timestamp: new Date(Date.now() - 42 * 60 * 1000).toISOString(),
       action: AUDIT_ACTION.DISPENSE,
       delta: -10,
-      previousQuantity: 500,
-      newQuantity: 490,
+      previousQuantity: 460,
+      newQuantity: 450,
       drugId: 'DRUG-PCM-04',
       drugName: 'Paracetamol',
       workerId: 'USR-ALIBAG-01',
@@ -384,8 +359,8 @@ export async function runSeed(): Promise<void> {
       timestamp: new Date(Date.now() - 25 * 60 * 1000).toISOString(),
       action: AUDIT_ACTION.DISPENSE,
       delta: -1,
-      previousQuantity: 14,
-      newQuantity: 13,
+      previousQuantity: 15,
+      newQuantity: 14,
       drugId: 'DRUG-ARV-02',
       drugName: 'Anti-Rabies Vaccine',
       workerId: 'USR-ALIBAG-01',
@@ -397,8 +372,11 @@ export async function runSeed(): Promise<void> {
     },
   ];
 
-  for (const dispense of sampleDispenses) {
-    await docClient.send(new PutCommand({ TableName: TABLE_NAMES.AUDIT_LOGS, Item: dispense }));
+  for (const dispense of sampleDispensesRaw) {
+    const prevHash = lastHashByFacility.get(dispense.facilityId) || 'GENESIS';
+    const signedDispense = signAuditEntry(dispense, prevHash);
+    lastHashByFacility.set(dispense.facilityId, signedDispense.sha256Hash);
+    await docClient.send(new PutCommand({ TableName: TABLE_NAMES.AUDIT_LOGS, Item: signedDispense }));
   }
 
   console.log(`\n✅ [Seed] Successfully seeded all data across separate domain tables!`);

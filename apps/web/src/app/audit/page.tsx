@@ -16,33 +16,22 @@ import {
   Search,
 } from 'lucide-react';
 
+import type { AuditLogEntry, AuditSummaryStats, GetAuditLogsResponse, VerifyAuditChainResponse } from '@meditory/shared';
 import { api } from '@/lib/api-client';
 
-interface AuditItem {
-  id?: string;
-  facilityId: string;
-  timestamp: string;
-  action: 'DISPENSE' | 'RESTOCK' | 'ADJUSTMENT';
-  delta: number;
-  previousQuantity: number;
-  newQuantity: number;
-  drugId: string;
-  drugName: string;
-  batchNumber?: string;
-  workerId: string;
-  workerName: string;
-  dispensedTo?: string;
-  patientName?: string;
-  notes?: string;
-  sha256Hash?: string;
-}
+type AuditItem = AuditLogEntry;
 
 export default function AuditLogPage() {
   const [logs, setLogs] = useState<AuditItem[]>([]);
+  const [summary, setSummary] = useState<AuditSummaryStats | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [actionFilter, setActionFilter] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [isVerifying, setIsVerifying] = useState(false);
+  const [verificationResult, setVerificationResult] = useState<VerifyAuditChainResponse | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // Progressive Disclosure: Expanded row state for forensic hash details
@@ -53,30 +42,73 @@ export default function AuditLogPage() {
     setTimeout(() => setToastMessage(null), 3500);
   };
 
-  const fetchLogs = async () => {
+  const fetchLogs = async (cursor?: string | null) => {
     try {
-      const data = await api.get('/api/clinic/audit');
-      if (data.logs) {
-        setLogs(data.logs);
+      if (cursor) {
+        setLoadingMore(true);
+      } else {
+        setLoading(true);
       }
+      const params = new URLSearchParams({
+        type: actionFilter,
+        limit: '50',
+      });
+      if (cursor) {
+        params.set('cursor', cursor);
+      }
+      const data = await api.get<GetAuditLogsResponse>(`/api/clinic/audit?${params.toString()}`);
+      if (data.logs) {
+        setLogs((prev) => (cursor ? [...prev, ...data.logs] : data.logs));
+      }
+      if (data.summary) {
+        setSummary(data.summary);
+      }
+      setNextCursor(data.nextCursor || null);
+      setHasMore(Boolean(data.hasMore && data.nextCursor));
     } catch (e: any) {
       console.error(e);
       showToast(e.message || 'Failed to load audit logs.');
     } finally {
       setLoading(false);
+      setLoadingMore(false);
+    }
+  };
+
+  const runVerification = async (showBannerToast: boolean = false) => {
+    setIsVerifying(true);
+    try {
+      const res = await api.get<VerifyAuditChainResponse>('/api/clinic/audit/verify');
+      setVerificationResult(res);
+      if (showBannerToast) {
+        if (res.valid) {
+          showToast(
+            `🔒 Cryptographic Chain Validated: ${res.verifiedCount}/${res.totalChecked} DynamoDB blocks verified via SHA-256.`
+          );
+        } else {
+          showToast(
+            `⚠️ Integrity Alert: ${res.tamperedCount} of ${res.totalChecked} blocks failed SHA-256 verification!`
+          );
+        }
+      }
+    } catch (e: any) {
+      if (showBannerToast) {
+        showToast(e.message || 'Failed to verify cryptographic audit chain.');
+      }
+    } finally {
+      setIsVerifying(false);
     }
   };
 
   useEffect(() => {
-    fetchLogs();
+    fetchLogs(null);
   }, [actionFilter]);
 
+  useEffect(() => {
+    runVerification(false);
+  }, []);
+
   const handleVerifyIntegrity = () => {
-    setIsVerifying(true);
-    setTimeout(() => {
-      setIsVerifying(false);
-      showToast('🔒 Cryptographic Chain Validated: All state blocks match SHA-256 tree.');
-    }, 800);
+    runVerification(true);
   };
 
   const handleExport = (format: string) => {
@@ -164,9 +196,23 @@ export default function AuditLogPage() {
               <h1 className="text-xl font-bold text-slate-900 tracking-tight">
                 Dispensary Audit Ledger
               </h1>
-              <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 text-[11px] font-bold flex items-center gap-1 border border-emerald-200">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                SHA-256 Validated
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold flex items-center gap-1 border ${
+                  verificationResult && !verificationResult.valid
+                    ? 'bg-rose-50 text-rose-800 border-rose-200'
+                    : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    verificationResult && !verificationResult.valid ? 'bg-rose-500' : 'bg-emerald-500'
+                  }`}
+                ></span>
+                {verificationResult
+                  ? verificationResult.valid
+                    ? `SHA-256 Verified (${verificationResult.verifiedCount})`
+                    : `${verificationResult.tamperedCount} Tampered`
+                  : 'Checking SHA-256...'}
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
@@ -196,72 +242,104 @@ export default function AuditLogPage() {
           </div>
         </div>
 
-        {/* 4 Summary KPI Cards (Single-Line Subtext to Reduce Noise) */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          {/* Card 1: Total Transactions */}
-          <div className="p-4 rounded-xl bg-white shadow-xs border border-slate-200 flex flex-col justify-between">
-            <div className="flex items-center justify-between text-slate-500 mb-1">
-              <span className="text-xs font-semibold">Total Transactions</span>
-              <FileCheck className="w-4 h-4 text-slate-400" />
-            </div>
-            <div>
-              <span className="text-2xl font-bold font-mono text-slate-900 block">
-                {logs.length || 184} Records
-              </span>
-              <span className="text-[11px] text-slate-500 mt-1 block">
-                +12% vs prior shift
-              </span>
-            </div>
-          </div>
+        {/* 4 Summary KPI Cards (Computed Dynamically from Clinic Audit Records) */}
+        {(() => {
+          const totalTransactions = summary?.totalTransactions ?? logs.length;
+          const totalDispensed =
+            summary?.totalDispensedUnits ??
+            logs
+              .filter((l) => l.action === 'DISPENSE')
+              .reduce((acc, l) => acc + Math.abs(l.delta), 0);
+          const routineDispensed = summary?.routineDispensedUnits ?? totalDispensed;
+          const emergencyDispensed = summary?.emergencyDispensedUnits ?? 0;
+          const totalRestocked =
+            summary?.totalRestockedUnits ??
+            logs
+              .filter((l) => l.action === 'RESTOCK')
+              .reduce((acc, l) => acc + Math.max(0, l.delta), 0);
+          const restockBatches =
+            summary?.restockBatchCount ?? logs.filter((l) => l.action === 'RESTOCK').length;
+          const integrityPct =
+            verificationResult && verificationResult.totalChecked > 0
+              ? Math.round((verificationResult.verifiedCount / verificationResult.totalChecked) * 100)
+              : verificationResult
+              ? 100
+              : null;
 
-          {/* Card 2: Dispensed Doses */}
-          <div className="p-4 rounded-xl bg-white shadow-xs border border-slate-200 flex flex-col justify-between">
-            <div className="flex items-center justify-between text-slate-500 mb-1">
-              <span className="text-xs font-semibold">Dispensed Doses</span>
-              <ArrowDownLeft className="w-4 h-4 text-teal-600" />
-            </div>
-            <div>
-              <span className="text-2xl font-bold font-mono text-slate-900 block">
-                342 Units
-              </span>
-              <span className="text-[11px] text-slate-500 mt-1 block">
-                312 routine · 30 emergency
-              </span>
-            </div>
-          </div>
+          return (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              {/* Card 1: Total Transactions */}
+              <div className="p-4 rounded-xl bg-white shadow-xs border border-slate-200 flex flex-col justify-between">
+                <div className="flex items-center justify-between text-slate-500 mb-1">
+                  <span className="text-xs font-semibold">Total Transactions</span>
+                  <FileCheck className="w-4 h-4 text-slate-400" />
+                </div>
+                <div>
+                  <span className="text-2xl font-bold font-mono text-slate-900 block">
+                    {loading ? '—' : `${totalTransactions.toLocaleString()} Records`}
+                  </span>
+                  <span className="text-[11px] text-slate-500 mt-1 block">
+                    {logs.length} loaded · {filteredLogs.length} matching filter
+                  </span>
+                </div>
+              </div>
 
-          {/* Card 3: Inward Restock Batches */}
-          <div className="p-4 rounded-xl bg-white shadow-xs border border-slate-200 flex flex-col justify-between">
-            <div className="flex items-center justify-between text-slate-500 mb-1">
-              <span className="text-xs font-semibold">Inward Restock</span>
-              <ArrowUpRight className="w-4 h-4 text-emerald-600" />
-            </div>
-            <div>
-              <span className="text-2xl font-bold font-mono text-emerald-700 block">
-                +1,250 Units
-              </span>
-              <span className="text-[11px] text-slate-500 mt-1 block">
-                4 verified dispatches recorded
-              </span>
-            </div>
-          </div>
+              {/* Card 2: Dispensed Doses */}
+              <div className="p-4 rounded-xl bg-white shadow-xs border border-slate-200 flex flex-col justify-between">
+                <div className="flex items-center justify-between text-slate-500 mb-1">
+                  <span className="text-xs font-semibold">Dispensed Doses</span>
+                  <ArrowDownLeft className="w-4 h-4 text-teal-600" />
+                </div>
+                <div>
+                  <span className="text-2xl font-bold font-mono text-slate-900 block">
+                    {loading ? '—' : `${totalDispensed.toLocaleString()} Units`}
+                  </span>
+                  <span className="text-[11px] text-slate-500 mt-1 block">
+                    {routineDispensed.toLocaleString()} routine · {emergencyDispensed.toLocaleString()} emergency
+                  </span>
+                </div>
+              </div>
 
-          {/* Card 4: Cryptographic Integrity */}
-          <div className="p-4 rounded-xl bg-white shadow-xs border border-slate-200 flex flex-col justify-between">
-            <div className="flex items-center justify-between text-slate-500 mb-1">
-              <span className="text-xs font-semibold">Ledger Integrity</span>
-              <Lock className="w-4 h-4 text-teal-600" />
+              {/* Card 3: Inward Restock Batches */}
+              <div className="p-4 rounded-xl bg-white shadow-xs border border-slate-200 flex flex-col justify-between">
+                <div className="flex items-center justify-between text-slate-500 mb-1">
+                  <span className="text-xs font-semibold">Inward Restock</span>
+                  <ArrowUpRight className="w-4 h-4 text-emerald-600" />
+                </div>
+                <div>
+                  <span className="text-2xl font-bold font-mono text-emerald-700 block">
+                    {loading ? '—' : `+${totalRestocked.toLocaleString()} Units`}
+                  </span>
+                  <span className="text-[11px] text-slate-500 mt-1 block">
+                    {restockBatches} verified dispatches recorded
+                  </span>
+                </div>
+              </div>
+
+              {/* Card 4: Cryptographic Integrity */}
+              <div className="p-4 rounded-xl bg-white shadow-xs border border-slate-200 flex flex-col justify-between">
+                <div className="flex items-center justify-between text-slate-500 mb-1">
+                  <span className="text-xs font-semibold">Ledger Integrity</span>
+                  <Lock className="w-4 h-4 text-teal-600" />
+                </div>
+                <div>
+                  <span
+                    className={`text-2xl font-bold font-mono block ${
+                      verificationResult && !verificationResult.valid ? 'text-rose-700' : 'text-emerald-700'
+                    }`}
+                  >
+                    {integrityPct === null ? 'Checking...' : `${integrityPct}% Validated`}
+                  </span>
+                  <span className="text-[11px] text-slate-500 mt-1 block">
+                    {verificationResult
+                      ? `${verificationResult.verifiedCount}/${verificationResult.totalChecked} SHA-256 blocks verified`
+                      : 'Tamper-evident DynamoDB commits'}
+                  </span>
+                </div>
+              </div>
             </div>
-            <div>
-              <span className="text-2xl font-bold font-mono text-emerald-700 block">
-                100% Validated
-              </span>
-              <span className="text-[11px] text-slate-500 mt-1 block">
-                Tamper-evident DynamoDB commits
-              </span>
-            </div>
-          </div>
-        </div>
+          );
+        })()}
 
         {/* Single-Row Filter Toolbar */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-2 rounded-xl border border-slate-200 shadow-xs">
@@ -463,8 +541,8 @@ export default function AuditLogPage() {
                                 </div>
                                 <div>
                                   <span className="font-sans">SHA-256 Digest:</span>{' '}
-                                  <span className="text-slate-600 bg-slate-200/70 px-2 py-0.5 rounded">
-                                    {log.sha256Hash || `sha256:${log.timestamp.slice(0, 10)}-${log.drugId}-verified`}
+                                  <span className="text-slate-600 bg-slate-200/70 px-2 py-0.5 rounded break-all">
+                                    {log.sha256Hash || 'Legacy Unsigned Entry'}
                                   </span>
                                 </div>
                               </div>
@@ -478,6 +556,18 @@ export default function AuditLogPage() {
               </tbody>
             </table>
           </div>
+          {hasMore && (
+            <div className="p-3 bg-slate-50 border-t border-slate-200 flex justify-center">
+              <button
+                type="button"
+                onClick={() => fetchLogs(nextCursor)}
+                disabled={loadingMore}
+                className="px-4 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-xs font-semibold text-slate-700 transition-colors disabled:opacity-50"
+              >
+                {loadingMore ? 'Loading more records...' : 'Load Older Audit Records'}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </WorkstationShell>

@@ -1,7 +1,6 @@
 # Meditory
 
 **Last-Mile Healthcare Inventory & Emergency Referral Network for Bharat**  
-*Built for the WeMakeDevs × AWS Hackathon ("Ship It" Track)*
 
 Meditory is a serverless, mobile-first internal inventory management and emergency inter-clinic referral platform built for primary healthcare clinics (Sub-Centres, Primary Health Centres [PHCs], and Community Health Centres [CHCs]) across rural and semi-urban India.
 
@@ -65,14 +64,15 @@ meditory/
 
 ## 🗄️ Database Architecture (Amazon DynamoDB Multi-Table)
 
-Meditory utilizes **4 clean, domain-separated DynamoDB tables** to avoid attribute pollution and maintain strict isolation:
+Meditory utilizes **5 clean, domain-separated DynamoDB tables** to avoid attribute pollution and maintain strict isolation:
 
 | Table Name | Partition Key (PK) | Sort Key (SK) | Global Secondary Index (GSI) | Purpose |
 |---|---|---|---|---|
-| **`Meditory_Facilities`** | `id` (e.g. `PHC-ALIBAG-01`) | — | — | Clinic metadata, geolocation (lat/long), and emergency contact phone. |
-| **`Meditory_Workers`** | `email` (e.g. `rahul.sharma@phc-alibag.in`) | — | — | Staff credentials, bcrypt-hashed password, assigned `facilityId`, and role. |
+| **`Meditory_Facilities`** | `id` (e.g. `PHC-ALIBAG-01`) | — | — | Clinic metadata, geolocation (lat/long), approval status, and emergency contact phone. |
+| **`Meditory_Workers`** | `email` (e.g. `rahul.sharma@phc-alibag.in`) | — | — | Staff credentials, bcrypt-hashed password, assigned `facilityId`, and role (`facility_worker` / `admin`). |
 | **`Meditory_Inventory`** | `facilityId` (e.g. `PHC-ALIBAG-01`) | `drugId` (e.g. `DRUG-ASV-01`) | `DrugLookupIndex`<br>(`drugId` [PK] + `status` [SK]) | Clinic shelf inventory with atomic condition expressions (`quantity >= :qty`). GSI enables cross-clinic stock lookup. |
-| **`Meditory_AuditLogs`** | `facilityId` (e.g. `PHC-ALIBAG-01`) | `timestamp` (ISO string) | — | Append-only audit trail capturing every dispense/restock event and staff identity. |
+| **`Meditory_AuditLogs`** | `facilityId` (e.g. `PHC-ALIBAG-01`) | `timestamp` (ISO string) | — | Append-only, SHA-256 hash-chained audit trail capturing every dispense, restock, and transfer event. |
+| **`Meditory_Requisitions`** | `id` (e.g. `REQ-...`) | — | `DonorRequisitionIndex` (`donorFacilityId` + `createdAt`)<br>`RequesterRequisitionIndex` (`requesterFacilityId` + `createdAt`) | Two-way handshake inter-clinic medicine transfer requests and 6-digit PIN verification state. |
 
 ---
 
@@ -116,8 +116,11 @@ Ensure you have the following installed on your system:
 ### 2. Clone & Install Dependencies
 Clone the repository and install all workspace dependencies across packages and apps:
 ```bash
-git clone https://github.com/mayankjain92/meditory.git
-cd meditory
+git clone https://github.com/kannsaaa/Meditory.git
+cd Meditory
+
+# Copy environment variables
+cp .env.example .env
 
 # Install all monorepo dependencies
 pnpm install
@@ -143,24 +146,24 @@ Populate the database with pre-configured Raigad district clinics, doctor creden
 pnpm seed
 ```
 This seeds:
-* **3 Health Facilities**: Alibag PHC (primary node), Vadkhal PHC (low stock), and Pen CHC (surplus hub).
-* **3 Verified Clinic Workers**: Medical officers with hashed credentials.
-* **18 Formulary Shelf Items**: Including Anti-Snake Venom (ASV), Anti-Rabies Vaccines (ARV), ORS, Paracetamol, and Amoxicillin.
-* **District Admin Account**: Initialized for District Health Authority governance.
+* **4 Health Facilities**: `PHC-ALIBAG-01` (Alibag PHC), `PHC-VADKHAL-02` (Vadkhal PHC), `CHC-PEN-03` (Pen CHC), and `DHA-RAIGAD-HQ` (District Health Authority HQ).
+* **10 Verified Staff Accounts**: 9 clinic medical officers (`facility_worker`) + 1 District Health Authority admin (`admin`).
+* **18 Formulary Shelf Items**: Canonical drugs (`DRUG-ASV-01`, `DRUG-ARV-02`, `DRUG-ORS-03`, `DRUG-PCM-04`, `DRUG-ADR-05`, `DRUG-AMX-06`) across the 3 clinics.
+* **20 SHA-256 Signed Audit Entries**: Baseline depot allocations and sample clinical dispenses.
 
 ---
 
-### 5. Run the Automated Test Suite (103 Tests)
+### 5. Run the Automated Test Suite (112 Tests)
 Run the full end-to-end integration and business logic verification suite:
 ```bash
 pnpm test
 ```
-Executes all **103 automated tests** across 9 test groups:
+Executes all **112 automated tests** across 9 test groups:
 1. Clinic Worker Authentication & Session Verification
 2. Shelf Inventory Retrieval & Multi-Table Tenancy
 3. Atomic 1-Tap Dispensing & CloudWatch Metrics
-4. Tamper-Evident Audit Logging & Restocking
-5. Inter-Clinic Referral Stock Locator (Haversine distance sorting)
+4. Tamper-Evident SHA-256 Audit Chain Verification, Filtering & Restocking
+5. Inter-Clinic Referral Stock Locator (Haversine distance sorting & live metadata)
 6. Two-Way Handshake Inter-Clinic Requisitions (6-digit PIN verification)
 7. Offline-First Sync Engine & Idempotent Batch Sync
 8. Emergency Doctor & Clinic Phone Directory
@@ -194,17 +197,17 @@ pnpm dev:admin
 
 ### 1. Primary Clinic Workers (Sign-in at [`http://localhost:3000/login`](http://localhost:3000/login))
 
-| Clinic / Health Facility | Facility Type | Staff Email | Password | Role | Demo Test Scenario |
+| Facility ID | Clinic / Health Facility | Staff Email | Password | Role | Demo Test Scenario |
 |---|---|---|---|---|---|
-| **Alibag PHC** | Primary Health Centre | `rahul.sharma@phc-alibag.in` | `Password@123` | `facility_worker` | **Zero ASV Stock**: 1-tap dispense, stockout alarm, and emergency referral trigger to Pen CHC. |
-| **Vadkhal PHC** | Primary Health Centre | `priya.deshmukh@phc-vadkhal.in` | `Password@123` | `facility_worker` | **Low Stock**: 2 vials remaining; demonstrates safety threshold indicators. |
-| **Pen CHC** | Community Health Centre | `amit.patil@chc-pen.in` | `Password@123` | `facility_worker` | **Surplus ASV Hub**: 25 vials in stock; receives inter-clinic transfer requisitions. |
+| `PHC-ALIBAG-01` | **Alibag PHC** | `rahul.sharma@phc-alibag.in` | `Password@123` | `facility_worker` | **Zero ASV Stock**: 1-tap dispense, stockout alarm, and emergency referral trigger to Pen CHC. |
+| `PHC-VADKHAL-02` | **Vadkhal PHC** | `priya.deshmukh@phc-vadkhal.in` | `Password@123` | `facility_worker` | **Low Stock**: 2 vials remaining; demonstrates safety threshold indicators. |
+| `CHC-PEN-03` | **Pen CHC** | `amit.patil@chc-pen.in` | `Password@123` | `facility_worker` | **Surplus ASV Hub**: 25 vials in stock; receives inter-clinic transfer requisitions. |
 
 ### 2. District Health Authority (Sign-in at [`http://localhost:3005`](http://localhost:3005))
 
-| Role | Portal URL | Official Email | Password | Permissions |
-|---|---|---|---|---|
-| **District Health Admin** | `http://localhost:3005` | `admin@meditory.gov.in` | `Password@123` | Review pending clinic registrations, 1-tap approvals, auto-seed formularies, state audit oversight. |
+| Facility ID | Role | Portal URL | Official Email | Password | Permissions |
+|---|---|---|---|---|---|
+| `DHA-RAIGAD-HQ` | **District Health Admin** | `http://localhost:3005` | `admin@meditory.gov.in` | `Password@123` | Review pending clinic registrations, 1-tap approvals, auto-seed formularies, state audit oversight. |
 
 ---
 
@@ -255,10 +258,10 @@ All internal workstation routes (`/rapid-desk`, `/locator`, `/audit`, `/admin`) 
 # Start all services concurrently
 pnpm dev
 
-# Inspect all 4 DynamoDB tables in formatted terminal tables
+# Inspect all 5 DynamoDB tables in formatted terminal tables
 pnpm inspect
 
-# Re-run full 103-test suite
+# Re-run full 112-test suite
 pnpm test
 
 # Reset and re-seed the local DynamoDB database

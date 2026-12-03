@@ -23,7 +23,7 @@ export async function loginHandler(event: APIGatewayProxyEventV2) {
     return badRequest('Invalid JSON payload.');
   }
 
-  const { email, password } = body;
+  const { email, password, rememberTerminal } = body;
   if (!email || !password) {
     return badRequest('Email and password are required.');
   }
@@ -75,15 +75,21 @@ export async function loginHandler(event: APIGatewayProxyEventV2) {
     return unauthorized('Clinic registration was rejected by District Health Authority.');
   }
 
-  // 4. Generate signed JWT
-  const token = signToken({
-    userId: worker.id,
-    facilityId: worker.facilityId,
-    facilityName: facility.name,
-    name: worker.name,
-    email: worker.email,
-    role: worker.role,
-  });
+  // 4. Generate signed JWT (12h shift lifetime when rememberTerminal is explicitly set)
+  const tokenExpiry = typeof rememberTerminal === 'boolean' ? '12h' : '24h';
+  const cookieMaxAge = rememberTerminal === false ? null : rememberTerminal === true ? 43200 : 86400;
+
+  const token = signToken(
+    {
+      userId: worker.id,
+      facilityId: worker.facilityId,
+      facilityName: facility.name,
+      name: worker.name,
+      email: worker.email,
+      role: worker.role,
+    },
+    tokenExpiry
+  );
 
   const safeWorker: FacilityWorker = {
     id: worker.id,
@@ -102,7 +108,7 @@ export async function loginHandler(event: APIGatewayProxyEventV2) {
     facility,
   };
 
-  const cookieHeader = buildCookieHeader(token);
+  const cookieHeader = buildCookieHeader(token, cookieMaxAge);
 
   return successResponse(responseBody, 200, {
     'Set-Cookie': cookieHeader,

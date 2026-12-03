@@ -43,6 +43,7 @@ import {
   ClipboardList,
   Loader2,
 } from 'lucide-react';
+import type { AuditLogEntry, GetAuditLogsResponse } from '@meditory/shared';
 import { api } from '@/lib/api-client';
 import {
   isOfflineMode,
@@ -181,9 +182,11 @@ function RapidDeskContent() {
   const [clinicDoctors, setClinicDoctors] = useState<ClinicDoctor[]>([]);
   const [clinicFacilities, setClinicFacilities] = useState<ClinicFacility[]>([]);
   const [currentClinicFacility, setCurrentClinicFacility] = useState<ClinicFacility | null>(null);
+  const [currentWorkerName, setCurrentWorkerName] = useState<string>('Duty Medical Officer');
   const [selectedDoctor, setSelectedDoctor] = useState<ClinicDoctor | null>(null);
   const [isDoctorDropdownOpen, setIsDoctorDropdownOpen] = useState(false);
   const doctorDropdownRef = useRef<HTMLDivElement>(null);
+  const appliedDeepLinkRef = useRef<string | null>(null);
 
   // Batch Staging Queues (Multi-Medicine Orders)
   const [queuedRestockItems, setQueuedRestockItems] = useState<QueuedStockItem[]>([]);
@@ -194,13 +197,33 @@ function RapidDeskContent() {
   // Live Shift Transactions (Consolidating both Restocks & Dispenses)
   const [shiftTransactions, setShiftTransactions] = useState<ShiftTransaction[]>([]);
 
-  // Sync view from URL param when navigation occurs
+  // Sync view, drug, and operation mode from URL query params (?view=...&drug=...&action=...)
   useEffect(() => {
     const viewParam = searchParams.get('view') as DeskView;
     if (viewParam && ['important', 'cold-storage', 'stock-entry', 'all'].includes(viewParam)) {
       setActiveView(viewParam);
     }
-  }, [searchParams]);
+    const drugParam = searchParams.get('drug');
+    const actionParam = searchParams.get('action')?.toLowerCase();
+    const deepLinkKey = `${viewParam || ''}|${drugParam || ''}|${actionParam || ''}`;
+
+    if (actionParam === 'dispense') {
+      setStockOpMode('DISPENSE');
+    } else if (actionParam === 'restock') {
+      setStockOpMode('RESTOCK');
+    }
+
+    if (drugParam && items.length > 0 && appliedDeepLinkRef.current !== deepLinkKey) {
+      const matched = items.find((i) => i.drugId === drugParam);
+      if (matched) {
+        selectMedicine(matched);
+        if (!actionParam) {
+          setStockOpMode(matched.quantity <= 0 ? 'RESTOCK' : 'RESTOCK');
+        }
+        appliedDeepLinkRef.current = deepLinkKey;
+      }
+    }
+  }, [searchParams, items]);
 
   // Helper to switch view and update URL query param
   const switchView = (view: DeskView) => {
@@ -240,7 +263,7 @@ function RapidDeskContent() {
       if (data.items) {
         setItems(data.items);
         await cacheShelfInventory(data.items);
-        if (data.items.length > 0 && !medicineQuery) {
+        if (data.items.length > 0 && !medicineQuery && !searchParams.get('drug')) {
           const first = data.items[0];
           setMedicineQuery(first.drugName);
           setSelectedDrugId(first.drugId);
@@ -291,6 +314,34 @@ function RapidDeskContent() {
     }
   };
 
+  const fetchShiftTransactions = async () => {
+    if (isOfflineMode()) return;
+    try {
+      const data = await api.get<GetAuditLogsResponse>('/api/clinic/audit?limit=25');
+      if (data?.logs && Array.isArray(data.logs)) {
+        const mapped: ShiftTransaction[] = data.logs.map((log: AuditLogEntry) => ({
+          id: log.id || `TX-${log.timestamp.slice(11, 19).replace(/:/g, '')}`,
+          type: log.action === 'RESTOCK' ? 'RESTOCK' : 'DISPENSE',
+          timestamp: log.timestamp,
+          drugId: log.drugId,
+          drugName: log.drugName,
+          quantity: Math.abs(log.delta),
+          unit: 'units',
+          batchNumber: log.batchNumber,
+          counterparty:
+            log.dispensedTo ||
+            log.patientName ||
+            (log.action === 'RESTOCK' ? 'District Medical Depot' : 'In-Clinic Use'),
+          notes: log.notes,
+          workerName: log.workerName,
+        }));
+        setShiftTransactions(mapped);
+      }
+    } catch {
+      // silent fallback when offline
+    }
+  };
+
   useEffect(() => {
     try {
       const storedFacility = sessionStorage.getItem('meditory_facility') || localStorage.getItem('meditory_facility');
@@ -300,11 +351,26 @@ function RapidDeskContent() {
           setCurrentClinicFacility(parsed);
         }
       }
+      const storedUser = sessionStorage.getItem('meditory_user') || localStorage.getItem('meditory_user');
+      if (storedUser) {
+        const parsedUser = JSON.parse(storedUser);
+        if (parsedUser.name) {
+          setCurrentWorkerName(parsedUser.name);
+        }
+      }
     } catch (e) {
-      console.warn('Could not rehydrate facility from storage:', e);
+      console.warn('Could not rehydrate facility/user from storage:', e);
     }
+    api
+      .get('/api/auth/me')
+      .then((me) => {
+        if (me?.user?.name) setCurrentWorkerName(me.user.name);
+        if (me?.facility?.id) setCurrentClinicFacility(me.facility);
+      })
+      .catch(() => {});
     fetchInventory();
     fetchDoctorsAndFacilities();
+    fetchShiftTransactions();
 
     const handleSynced = (e: any) => {
       if (e?.detail && Array.isArray(e.detail)) {
@@ -312,6 +378,7 @@ function RapidDeskContent() {
       } else {
         fetchInventory();
       }
+      fetchShiftTransactions();
     };
 
     const handleFocus = () => {
@@ -564,7 +631,7 @@ function RapidDeskContent() {
         batchNumber: targetItem.batchNumber,
         counterparty: recipient,
         notes: dispenseNotes || (dispensePurpose === 'INTERNAL' ? internalDept : undefined),
-        workerName: selectedDoctor?.name || 'Dr. Rahul Sharma',
+        workerName: selectedDoctor?.name || currentWorkerName,
       };
       setShiftTransactions((prev) => [newTx, ...prev]);
       setDispenseRecipient('');
@@ -666,7 +733,7 @@ function RapidDeskContent() {
             });
           } else {
             const newItem: DrugItem = {
-              facilityId: currentClinicFacility?.id || 'PHC-ALIBAG-01',
+              facilityId: currentClinicFacility?.id || '',
               drugId: effectiveDrugId,
               drugName: effectiveDrugName,
               genericName: effectiveGenericName,
@@ -698,7 +765,7 @@ function RapidDeskContent() {
           expiryDate: intakeExpiry,
           counterparty: intakeChallan ? `District Depot (${intakeChallan})` : 'District Medical Depot Intake',
           notes: intakeChallan || undefined,
-          workerName: selectedDoctor?.name || 'Dr. Rahul Sharma',
+          workerName: selectedDoctor?.name || currentWorkerName,
         };
         setShiftTransactions((prev) => [newTx, ...prev]);
 
@@ -762,7 +829,7 @@ function RapidDeskContent() {
           });
         } else {
           const newItem: DrugItem = {
-            facilityId: currentClinicFacility?.id || 'PHC-ALIBAG-01',
+            facilityId: currentClinicFacility?.id || '',
             drugId: effectiveDrugId,
             drugName: effectiveDrugName,
             genericName: effectiveGenericName,
@@ -1101,7 +1168,7 @@ function RapidDeskContent() {
               return [
                 ...prev,
                 {
-                  facilityId: currentClinicFacility?.id || 'PHC-ALIBAG-01',
+                  facilityId: currentClinicFacility?.id || '',
                   drugId: item.drugId,
                   drugName: item.drugName,
                   genericName: item.genericName,
@@ -1133,7 +1200,7 @@ function RapidDeskContent() {
             expiryDate: item.expiryDate,
             counterparty: `District Depot (${item.challanNumber || intakeChallan})`,
             notes: item.challanNumber || intakeChallan,
-            workerName: selectedDoctor?.name || 'Dr. Rahul Sharma',
+            workerName: selectedDoctor?.name || currentWorkerName,
           });
 
           successCount++;
@@ -1185,7 +1252,7 @@ function RapidDeskContent() {
             );
           } else {
             const newItem: DrugItem = {
-              facilityId: currentClinicFacility?.id || 'PHC-ALIBAG-01',
+              facilityId: currentClinicFacility?.id || '',
               drugId: item.drugId,
               drugName: item.drugName,
               genericName: item.genericName,
@@ -1222,7 +1289,7 @@ function RapidDeskContent() {
           expiryDate: item.expiryDate,
           counterparty: `District Depot (${item.challanNumber || intakeChallan})`,
           notes: item.challanNumber || intakeChallan,
-          workerName: selectedDoctor?.name || 'Dr. Rahul Sharma',
+          workerName: selectedDoctor?.name || currentWorkerName,
         });
 
         successCount++;
@@ -1327,7 +1394,7 @@ function RapidDeskContent() {
             batchNumber: item.batchNumber,
             counterparty: recipient,
             notes: dispenseNotes || undefined,
-            workerName: selectedDoctor?.name || 'Dr. Rahul Sharma',
+            workerName: selectedDoctor?.name || currentWorkerName,
           });
 
           successCount++;
@@ -1373,7 +1440,7 @@ function RapidDeskContent() {
           batchNumber: item.batchNumber,
           counterparty: recipient,
           notes: dispenseNotes || undefined,
-          workerName: selectedDoctor?.name || 'Dr. Rahul Sharma',
+          workerName: selectedDoctor?.name || currentWorkerName,
         });
 
         successCount++;
@@ -1727,7 +1794,13 @@ function RapidDeskContent() {
                           </div>
                           <div className="flex justify-between text-[10px] text-slate-400 font-mono">
                             <span>{pct}% of safety buffer</span>
-                            <span>{item.quantity < item.threshold ? `-${item.threshold - item.quantity} deficit` : 'Safe'}</span>
+                            <span>
+                              {item.quantity < item.threshold
+                                ? `-${item.threshold - item.quantity} deficit`
+                                : item.quantity === item.threshold
+                                ? 'At buffer threshold'
+                                : 'Safe'}
+                            </span>
                           </div>
                         </div>
 
@@ -1976,7 +2049,7 @@ function RapidDeskContent() {
               {coldStorageItems.map((item) => {
                 const qtyNum = Number(item.quantity) || 0;
                 const isOut = qtyNum <= 0 || item.status === 'OUT_OF_STOCK';
-                const isLow = !isOut && (qtyNum < (item.threshold || 10) || item.status === 'LOW_STOCK');
+                const isLow = !isOut && (qtyNum <= (item.threshold || 10) || item.status === 'LOW_STOCK');
 
                 return (
                   <div
@@ -2329,7 +2402,7 @@ function RapidDeskContent() {
                                     className={`inline-block font-mono font-bold text-xs px-2 py-0.5 rounded-full ${
                                       item.quantity === 0
                                         ? 'bg-rose-100 text-rose-800'
-                                        : item.quantity < item.threshold
+                                        : item.quantity <= item.threshold
                                         ? 'bg-amber-100 text-amber-800'
                                         : 'bg-emerald-100 text-emerald-800'
                                     }`}
@@ -2774,7 +2847,7 @@ function RapidDeskContent() {
                           className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full flex items-center gap-1 border ${
                             matchedIntakeItem.quantity === 0
                               ? 'bg-rose-100 text-rose-800 border-rose-200'
-                              : matchedIntakeItem.quantity < matchedIntakeItem.threshold
+                              : matchedIntakeItem.quantity <= matchedIntakeItem.threshold
                               ? 'bg-amber-100 text-amber-800 border-amber-200'
                               : 'bg-emerald-100 text-emerald-800 border-emerald-200'
                           }`}
@@ -2876,7 +2949,7 @@ function RapidDeskContent() {
                                     className={`inline-block font-mono font-bold text-xs px-2 py-0.5 rounded-full ${
                                       item.quantity === 0
                                         ? 'bg-rose-100 text-rose-800'
-                                        : item.quantity < item.threshold
+                                        : item.quantity <= item.threshold
                                         ? 'bg-amber-100 text-amber-800'
                                         : 'bg-emerald-100 text-emerald-800'
                                     }`}
@@ -3828,7 +3901,7 @@ function RapidDeskContent() {
                         </div>
 
                         <div className="flex items-center justify-between text-[10px] text-slate-400 pt-1 border-t border-slate-200/60 font-mono">
-                          <span>{tx.workerName || 'Dr. Rahul Sharma'}</span>
+                          <span>{tx.workerName || currentWorkerName}</span>
                           <span>{tx.id}</span>
                         </div>
                       </div>

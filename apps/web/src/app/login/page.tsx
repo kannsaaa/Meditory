@@ -62,10 +62,14 @@ export default function LoginPage() {
     setIsSubmitting(true);
 
     try {
-      const data = await api.post('/api/auth/login', { email: email.trim(), password });
+      const data = await api.post('/api/auth/login', {
+        email: email.trim(),
+        password,
+        rememberTerminal,
+      });
 
-      // Store the token and worker profile across session and local storage
-      setStoredSession(data.token, data.user, data.facility);
+      // Store the token and worker profile according to 12h shift preference
+      setStoredSession(data.token, data.user, data.facility, rememberTerminal);
 
       setLoginSuccess(true);
       showToast(`Welcome, ${data.user?.name || 'Staff'}. Terminal Session Established.`);

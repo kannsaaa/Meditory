@@ -3,6 +3,7 @@ import {
   putRecord,
   getRecord,
   getAllRecords,
+  getRecordsByIndex,
   deleteRecord,
   clearRecords,
 } from './indexeddb';
@@ -10,6 +11,7 @@ import { api } from './api-client';
 
 export interface QueuedAction {
   clientActionId: string;
+  facilityId?: string;
   action: 'DISPENSE' | 'RESTOCK';
   drugId: string;
   drugName?: string;
@@ -19,6 +21,22 @@ export interface QueuedAction {
   notes?: string;
   batchNumber?: string;
   timestamp: string;
+  lastError?: string;
+  retryCount?: number;
+}
+
+function getActiveFacilityId(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw = sessionStorage.getItem('meditory_facility') || localStorage.getItem('meditory_facility');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.id) return String(parsed.id);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return '';
 }
 
 type SyncListener = (state: {
@@ -88,11 +106,13 @@ if (typeof window !== 'undefined') {
 export async function cacheShelfInventory(items: any[]): Promise<void> {
   if (typeof window === 'undefined' || !items || !Array.isArray(items)) return;
   try {
-    // Clear old/duplicate cached records first so local IndexedDB strictly mirrors authoritative DB state
+    const activeFacilityId = getActiveFacilityId() || items[0]?.facilityId || '';
+    // Clear old/duplicate cached records first so local IndexedDB strictly mirrors the active clinic's state
     await clearRecords(STORES.INVENTORY);
     for (const item of items) {
-      if (item.drugId) {
-        await putRecord(STORES.INVENTORY, item);
+      const facilityId = item.facilityId || activeFacilityId;
+      if (item.drugId && facilityId) {
+        await putRecord(STORES.INVENTORY, { ...item, facilityId });
       }
     }
     lastSyncTimestamp = new Date().toISOString();
@@ -104,11 +124,15 @@ export async function cacheShelfInventory(items: any[]): Promise<void> {
 }
 
 /**
- * Retrieve shelf inventory from IndexedDB cache
+ * Retrieve shelf inventory from IndexedDB cache scoped to the active clinic
  */
 export async function getCachedShelfInventory(): Promise<any[]> {
   if (typeof window === 'undefined') return [];
   try {
+    const activeFacilityId = getActiveFacilityId();
+    if (activeFacilityId) {
+      return await getRecordsByIndex(STORES.INVENTORY, 'facilityId', activeFacilityId);
+    }
     return await getAllRecords(STORES.INVENTORY);
   } catch {
     return [];
@@ -127,17 +151,21 @@ export async function queueOfflineDispense(
   const clientActionId = `act-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   const now = new Date().toISOString();
 
+  const activeFacilityId = getActiveFacilityId();
+
   // 1. Get cached record and decrement optimistically
   let drugName = drugId;
   let newQuantity = 0;
 
   try {
-    const cachedItem = await getRecord<any>(STORES.INVENTORY, drugId);
+    const cachedItem = activeFacilityId
+      ? await getRecord<any>(STORES.INVENTORY, [activeFacilityId, drugId])
+      : null;
     if (cachedItem) {
       drugName = cachedItem.drugName || drugId;
       newQuantity = Math.max(0, (cachedItem.quantity || 0) - quantity);
       cachedItem.quantity = newQuantity;
-      cachedItem.status = newQuantity <= 0 ? 'OUT_OF_STOCK' : newQuantity < (cachedItem.threshold || 10) ? 'LOW_STOCK' : 'IN_STOCK';
+      cachedItem.status = newQuantity <= 0 ? 'OUT_OF_STOCK' : newQuantity <= (cachedItem.threshold || 10) ? 'LOW_STOCK' : 'IN_STOCK';
       cachedItem.lastDispensedAt = now;
       await putRecord(STORES.INVENTORY, cachedItem);
     }
@@ -149,6 +177,7 @@ export async function queueOfflineDispense(
   const effectiveClinic = requestingClinicOrName?.trim() || 'Authorized Clinic Requisition';
   const actionRecord: QueuedAction = {
     clientActionId,
+    facilityId: activeFacilityId || undefined,
     action: 'DISPENSE',
     drugId,
     drugName,
@@ -194,22 +223,26 @@ export async function queueOfflineRestock(
 
   let drugName = drugMeta?.drugName || drugId;
   let newQuantity = quantity;
+  let activeFacilityId = getActiveFacilityId();
 
   try {
-    const cachedItem = await getRecord<any>(STORES.INVENTORY, drugId);
+    const cachedItem = activeFacilityId
+      ? await getRecord<any>(STORES.INVENTORY, [activeFacilityId, drugId])
+      : null;
     if (cachedItem) {
       drugName = cachedItem.drugName || drugMeta?.drugName || drugId;
       newQuantity = (cachedItem.quantity || 0) + quantity;
       cachedItem.quantity = newQuantity;
-      cachedItem.status = newQuantity < (cachedItem.threshold || 10) ? 'LOW_STOCK' : 'IN_STOCK';
+      cachedItem.status = newQuantity <= (cachedItem.threshold || 10) ? 'LOW_STOCK' : 'IN_STOCK';
       cachedItem.lastRestockedAt = now;
       if (drugMeta?.batchNumber) cachedItem.batchNumber = drugMeta.batchNumber;
       if (drugMeta?.expiryDate) cachedItem.expiryDate = drugMeta.expiryDate;
       await putRecord(STORES.INVENTORY, cachedItem);
-    } else if (drugMeta) {
+    } else if (drugMeta && activeFacilityId) {
+      const threshold = drugMeta.threshold || 20;
       // New drug restocked while offline
       await putRecord(STORES.INVENTORY, {
-        facilityId: 'PHC-ALIBAG-01',
+        facilityId: activeFacilityId,
         drugId,
         drugName: drugMeta.drugName || drugId,
         genericName: drugMeta.genericName || drugMeta.drugName || drugId,
@@ -217,10 +250,10 @@ export async function queueOfflineRestock(
         form: drugMeta.form || 'Tablet',
         quantity,
         unit: drugMeta.unit || 'Units',
-        threshold: drugMeta.threshold || 20,
+        threshold,
         tier: drugMeta.tier || 'ESSENTIAL',
         isCritical: drugMeta.tier === 'EMERGENCY',
-        status: 'IN_STOCK',
+        status: quantity <= 0 ? 'OUT_OF_STOCK' : quantity <= threshold ? 'LOW_STOCK' : 'IN_STOCK',
         batchNumber: drugMeta.batchNumber,
         expiryDate: drugMeta.expiryDate,
         storageLocation: drugMeta.storageLocation,
@@ -233,12 +266,14 @@ export async function queueOfflineRestock(
 
   const actionRecord: QueuedAction = {
     clientActionId,
+    facilityId: activeFacilityId || undefined,
     action: 'RESTOCK',
     drugId,
     drugName,
     quantity,
     dispensedTo: challanNumber ? `District Medical Depot (${challanNumber})` : 'Offline Depot Intake',
     notes: challanNumber ? `Challan: ${challanNumber}` : undefined,
+    batchNumber: drugMeta?.batchNumber,
     timestamp: now,
   };
 
@@ -308,10 +343,12 @@ export async function syncPendingActions(): Promise<{
         clientActionId: a.clientActionId,
         action: a.action,
         drugId: a.drugId,
+        drugName: a.drugName,
         quantity: a.quantity,
         dispensedTo: a.dispensedTo,
         patientName: a.patientName,
         notes: a.notes,
+        batchNumber: a.batchNumber,
         timestamp: a.timestamp,
       })),
     };
@@ -324,14 +361,24 @@ export async function syncPendingActions(): Promise<{
     }>('/api/clinic/sync-batch', payload);
 
     const errors: string[] = [];
+    const actionById = new Map(queuedActions.map((a) => [a.clientActionId, a]));
 
-    // Delete confirmed actions from IndexedDB queue
+    // Delete confirmed actions from IndexedDB queue; preserve failed actions for retry & visibility
     if (res.results && Array.isArray(res.results)) {
       for (const r of res.results) {
-        // Delete action whether success or permanent rejection so it does not permanently poison the queue
-        await deleteRecord(STORES.OFFLINE_QUEUE, r.clientActionId);
-        if (r.error) {
-          errors.push(r.error);
+        if (r.success) {
+          await deleteRecord(STORES.OFFLINE_QUEUE, r.clientActionId);
+        } else {
+          const errMsg = r.error || 'Synchronization rejected by server.';
+          errors.push(errMsg);
+          const existing = actionById.get(r.clientActionId);
+          if (existing) {
+            await putRecord(STORES.OFFLINE_QUEUE, {
+              ...existing,
+              lastError: errMsg,
+              retryCount: (existing.retryCount || 0) + 1,
+            });
+          }
         }
       }
     }

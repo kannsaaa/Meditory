@@ -36,6 +36,10 @@
     "dynamodb",
     "nextjs"
   ],
-  "author": "Mayank",
+  "author": "kannsaaa",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kannsaaa/Meditory.git"
+  },
   "license": "MIT"
 }

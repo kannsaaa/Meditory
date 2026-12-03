@@ -61,6 +61,20 @@ async function inspectDatabase() {
   }));
   console.log(`\n📜 TABLE: ${TABLE_NAMES.AUDIT_LOGS} (${auditLogs.length} audit entries)`);
   console.table(auditLogs);
+
+  // 5. Inter-Clinic Requisitions Table
+  const reqRes = await docClient.send(new ScanCommand({ TableName: TABLE_NAMES.REQUISITIONS }));
+  const requisitions = (reqRes.Items || []).map((r) => ({
+    ID: r.id,
+    Requester: r.requesterFacilityId,
+    Donor: r.donorFacilityId,
+    Drug: r.drugId,
+    Qty: `${r.quantity} ${r.unit}`,
+    Urgency: r.urgency,
+    Status: r.status,
+  }));
+  console.log(`\n🔄 TABLE: ${TABLE_NAMES.REQUISITIONS} (${requisitions.length} requisitions)`);
+  console.table(requisitions);
 }
 
 inspectDatabase().catch(console.error);

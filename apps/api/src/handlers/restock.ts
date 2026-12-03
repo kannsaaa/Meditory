@@ -8,13 +8,13 @@ import {
   RestockResponse,
   StockStatus,
 } from '@meditory/shared';
-import { docClient } from '../shared/ddb.js';
+import { docClient, nextUniqueAuditTimestamp, getLatestAuditHash, signAuditEntry } from '../shared/ddb.js';
 import { getAuthenticatedSession, enforceClinicScope } from '../authorizer/index.js';
 import { successResponse, badRequest, unauthorized, forbidden, notFound } from '../shared/response.js';
 
 function computeStockStatus(quantity: number, threshold: number): StockStatus {
   if (quantity <= 0) return STOCK_STATUS.OUT_OF_STOCK;
-  if (quantity < threshold) return STOCK_STATUS.LOW_STOCK;
+  if (quantity <= threshold) return STOCK_STATUS.LOW_STOCK;
   return STOCK_STATUS.IN_STOCK;
 }
 
@@ -84,6 +84,10 @@ export async function restockHandler(event: APIGatewayProxyEventV2) {
   let drugName = body.drugName || drugId;
   let newStatus: StockStatus;
   const now = new Date().toISOString();
+  const auditTimestamp = nextUniqueAuditTimestamp();
+
+  const newItemNow = now;
+  const previousHash = await getLatestAuditHash(facilityId);
 
   if (!currentItem) {
     if (!body.drugName) {
@@ -114,26 +118,29 @@ export async function restockHandler(event: APIGatewayProxyEventV2) {
       batchNumber: body.batchNumber,
       expiryDate: body.expiryDate,
       storageLocation: body.storageLocation,
-      updatedAt: now,
-      lastRestockedAt: now,
+      updatedAt: newItemNow,
+      lastRestockedAt: newItemNow,
     };
 
-    const auditEntry = {
-      facilityId,
-      timestamp: now,
-      action: AUDIT_ACTION.RESTOCK,
-      delta: restockQty,
-      previousQuantity: 0,
-      newQuantity,
-      drugId,
-      drugName,
-      workerId: session.userId,
-      workerName: session.name,
-      dispensedTo: body.challanNumber
-        ? `District Medical Depot (${body.challanNumber})`
-        : 'District Medical Depot Intake',
-      batchNumber: body.batchNumber || undefined,
-    };
+    const auditEntry = signAuditEntry(
+      {
+        facilityId,
+        timestamp: auditTimestamp,
+        action: AUDIT_ACTION.RESTOCK,
+        delta: restockQty,
+        previousQuantity: 0,
+        newQuantity,
+        drugId,
+        drugName,
+        workerId: session.userId,
+        workerName: session.name,
+        dispensedTo: body.challanNumber
+          ? `District Medical Depot (${body.challanNumber})`
+          : 'District Medical Depot Intake',
+        batchNumber: body.batchNumber || undefined,
+      },
+      previousHash
+    );
 
     // 2. Atomic DynamoDB Transaction for New Item + Audit Log
     await docClient.send(
@@ -172,22 +179,25 @@ export async function restockHandler(event: APIGatewayProxyEventV2) {
     drugName = currentItem.drugName;
     newStatus = computeStockStatus(newQuantity, currentItem.threshold);
 
-    const auditEntry = {
-      facilityId,
-      timestamp: now,
-      action: AUDIT_ACTION.RESTOCK,
-      delta: restockQty,
-      previousQuantity,
-      newQuantity,
-      drugId,
-      drugName,
-      workerId: session.userId,
-      workerName: session.name,
-      dispensedTo: body.challanNumber
-        ? `District Medical Depot (${body.challanNumber})`
-        : 'District Medical Depot Intake',
-      batchNumber: body.batchNumber || undefined,
-    };
+    const auditEntry = signAuditEntry(
+      {
+        facilityId,
+        timestamp: auditTimestamp,
+        action: AUDIT_ACTION.RESTOCK,
+        delta: restockQty,
+        previousQuantity,
+        newQuantity,
+        drugId,
+        drugName,
+        workerId: session.userId,
+        workerName: session.name,
+        dispensedTo: body.challanNumber
+          ? `District Medical Depot (${body.challanNumber})`
+          : 'District Medical Depot Intake',
+        batchNumber: body.batchNumber || undefined,
+      },
+      previousHash
+    );
 
     // 2. Atomic DynamoDB Transaction for Stock Increment + Audit Log
     await docClient.send(

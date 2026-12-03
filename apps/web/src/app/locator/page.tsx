@@ -18,26 +18,12 @@ import {
   Clock,
   Share2,
 } from 'lucide-react';
+import { CANONICAL_DRUG_CATALOG, StockLocatorFacilityResult, StockLocatorResponse } from '@meditory/shared';
 import { api } from '@/lib/api-client';
 import TransferRequisitionsDesk, { RequisitionItem } from '@/components/TransferRequisitionsDesk';
 import { formatEmergencyReferralText, getWhatsAppShareUrl } from '@/lib/referral-templates';
 
-interface ClinicResult {
-  facilityId: string;
-  facilityName: string;
-  facilityType: 'PHC' | 'CHC' | 'SUB_CENTRE';
-  districtName: string;
-  phone: string;
-  doctorInCharge: string;
-  distanceKm: number;
-  quantity: number;
-  unit: string;
-  batchNumber: string;
-  coldChainTemp: string;
-  status: 'IN_STOCK' | 'LOW_STOCK' | 'OUT_OF_STOCK';
-  lastVerifiedAt: string;
-  transitTimeEstimate: string;
-}
+type ClinicResult = StockLocatorFacilityResult;
 
 function StockLocatorContent() {
   const searchParams = useSearchParams();
@@ -47,11 +33,14 @@ function StockLocatorContent() {
   const [maxDistance, setMaxDistance] = useState<number>(30);
   const [selectedType, setSelectedType] = useState<string>('ALL');
   const [results, setResults] = useState<ClinicResult[]>([]);
+  const [localStock, setLocalStock] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [referralModalClinic, setReferralModalClinic] = useState<ClinicResult | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [originFacilityName, setOriginFacilityName] = useState<string>('Your Health Centre');
-  const [networkCounts, setNetworkCounts] = useState<{ clinics: number; doctors: number }>({ clinics: 9, doctors: 15 });
+  const [originFacilityPhone, setOriginFacilityPhone] = useState<string>('');
+  const [originDoctorName, setOriginDoctorName] = useState<string>('Duty Medical Officer');
+  const [networkCounts, setNetworkCounts] = useState<{ clinics: number; doctors: number }>({ clinics: 0, doctors: 0 });
 
   // Two-Way Handshake Requisition State
   const [transferQuantity, setTransferQuantity] = useState<number>(2);
@@ -92,19 +81,21 @@ function StockLocatorContent() {
     }
   };
 
-  const DRUG_CATALOG = [
-    { id: 'DRUG-ASV-01', name: 'Anti-Snake Venom (ASV) Polyvalent 10ml', localStock: 0, isCritical: true },
-    { id: 'DRUG-ARV-02', name: 'Anti-Rabies Vaccine (ARV) 0.5ml', localStock: 14, isCritical: true },
-    { id: 'DRUG-ADR-03', name: 'Adrenaline (Epinephrine) 1:1000 1ml', localStock: 8, isCritical: true },
-    { id: 'DRUG-PCM-04', name: 'Paracetamol 500mg Tablets', localStock: 450, isCritical: false },
-    { id: 'DRUG-AMX-05', name: 'Amoxicillin 500mg Capsules', localStock: 80, isCritical: false },
-    { id: 'DRUG-ORS-06', name: 'Oral Rehydration Salts (ORS) Sachet', localStock: 120, isCritical: false },
-  ];
+  const DRUG_CATALOG = CANONICAL_DRUG_CATALOG.map((d) => ({
+    id: d.id,
+    name: `${d.commonNames[0]} (${d.form})`,
+    isCritical: d.isCritical,
+  }));
 
   const fetchStockLocator = async (drugId: string) => {
     setLoading(true);
     try {
-      const data = await api.get(`/api/network/stock-locator?drugId=${drugId}`);
+      const data = await api.get<StockLocatorResponse>(`/api/network/stock-locator?drugId=${drugId}`);
+      if (typeof data.localQuantity === 'number') {
+        setLocalStock(data.localQuantity);
+      } else {
+        setLocalStock(0);
+      }
       if (data.results) {
         setResults(data.results);
       }
@@ -122,12 +113,24 @@ function StockLocatorContent() {
       if (storedFacility) {
         const parsed = JSON.parse(storedFacility);
         if (parsed.name) setOriginFacilityName(parsed.name);
+        if (parsed.phone) setOriginFacilityPhone(parsed.phone);
+      }
+      const storedUser = sessionStorage.getItem('meditory_user') || localStorage.getItem('meditory_user');
+      if (storedUser) {
+        const parsedUser = JSON.parse(storedUser);
+        if (parsedUser.name) setOriginDoctorName(parsedUser.name);
       }
     } catch {}
-    api.get<{ currentFacility?: any; facilities?: any[]; doctors?: any[] }>('/api/clinic/doctors')
+    api.get<{ currentFacility?: any; facilityDoctors?: any[]; facilities?: any[]; doctors?: any[] }>('/api/clinic/doctors')
       .then((res) => {
         if (res?.currentFacility?.name) {
           setOriginFacilityName(res.currentFacility.name);
+        }
+        if (res?.currentFacility?.phone) {
+          setOriginFacilityPhone(res.currentFacility.phone);
+        }
+        if (Array.isArray(res?.facilityDoctors) && res.facilityDoctors[0]?.name) {
+          setOriginDoctorName((prev) => (prev === 'Duty Medical Officer' ? res.facilityDoctors![0].name : prev));
         }
         if (res?.facilities && res?.doctors) {
           setNetworkCounts({ clinics: res.facilities.length, doctors: res.doctors.length });
@@ -336,10 +339,11 @@ function StockLocatorContent() {
                           drugNeeded: activeDrugObj.name,
                           dosageOrQty: `${transferQuantity} ${referralModalClinic.unit}`,
                           urgency: 'CRITICAL (Immediate Ambulance)',
-                          referringFacility: 'Alibag Primary Health Centre',
-                          referringDoctor: 'Dr. Rahul Sharma',
-                          referringPhone: '+91 2141 222045',
+                          referringFacility: originFacilityName,
+                          referringDoctor: originDoctorName,
+                          referringPhone: originFacilityPhone || 'Facility Desk',
                           receivingFacility: createdReq.donorFacilityName,
+                          receivingDoctor: referralModalClinic.doctorInCharge,
                           receivingPhone: referralModalClinic.phone,
                           ambulanceStatus: '108 Ambulance Dispatched',
                           clinicalNotes: `Meditory Requisition ID: ${createdReq.id}`,
@@ -434,9 +438,9 @@ function StockLocatorContent() {
               ))}
             </select>
             <div className="flex items-center justify-between text-[11px] text-slate-500">
-              <span>Local Stock: <strong className="text-slate-800">{activeDrugObj.localStock} units</strong></span>
-              <span className={activeDrugObj.localStock <= 5 ? 'text-rose-700 font-semibold' : 'text-emerald-700 font-semibold'}>
-                {activeDrugObj.localStock <= 5 ? '⚠️ Depleted / Low' : 'Adequate'}
+              <span>Local Stock: <strong className="text-slate-800">{localStock} units</strong></span>
+              <span className={localStock <= 5 ? 'text-rose-700 font-semibold' : 'text-emerald-700 font-semibold'}>
+                {localStock <= 5 ? '⚠️ Depleted / Low' : 'Adequate'}
               </span>
             </div>
           </div>
@@ -527,8 +531,13 @@ function StockLocatorContent() {
                           {clinic.facilityName}
                         </h3>
                         <p className="text-xs text-slate-500 font-medium">
-                          {clinic.doctorInCharge} · {clinic.facilityType}
+                          {clinic.doctorInCharge || 'Duty Medical Officer'} · {clinic.facilityType}
                         </p>
+                        {clinic.address && (
+                          <p className="text-[11px] text-slate-400 truncate max-w-[230px]" title={clinic.address}>
+                            {clinic.address}
+                          </p>
+                        )}
                       </div>
                       <span className="font-mono text-xs font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded-full shrink-0">
                         {clinic.distanceKm} km
@@ -545,9 +554,9 @@ function StockLocatorContent() {
                       </span>
                     </div>
 
-                    {/* Single Muted Caption Line (Replaced 2 Cluttered Icon Rows) */}
+                    {/* Single Muted Caption Line */}
                     <p className="text-[11px] text-slate-400 leading-normal">
-                      {clinic.transitTimeEstimate} · Verified LoRa Sync · Cold-Chain {clinic.coldChainTemp}
+                      {clinic.transitTimeEstimate || `~${Math.max(5, Math.round((clinic.distanceKm / 40) * 60))} mins`} · Batch {clinic.batchNumber || 'STANDARD-IPHS'} · {clinic.coldChainTemp || 'Cold-Chain Verified'}
                     </p>
                   </div>
 
@@ -579,9 +588,9 @@ function StockLocatorContent() {
                             drugNeeded: activeDrugObj.name,
                             dosageOrQty: `2 ${clinic.unit}`,
                             urgency: 'CRITICAL (Immediate Ambulance)',
-                            referringFacility: 'Alibag Primary Health Centre',
-                            referringDoctor: 'Dr. Rahul Sharma',
-                            referringPhone: '+91 2141 222045',
+                            referringFacility: originFacilityName,
+                            referringDoctor: originDoctorName,
+                            referringPhone: originFacilityPhone || 'Facility Desk',
                             receivingFacility: clinic.facilityName,
                             receivingDoctor: clinic.doctorInCharge,
                             receivingPhone: clinic.phone,

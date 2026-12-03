@@ -14,45 +14,62 @@ import {
   FileCheck2,
   Loader2,
 } from 'lucide-react';
-import { api, getStoredToken, clearStoredSession } from '@/lib/api-client';
+import { api, clearStoredSession, ensureTerminalSession } from '@/lib/api-client';
+
+const ADMIN_PORTAL_URL = process.env.NEXT_PUBLIC_ADMIN_URL || 'http://localhost:3005';
 
 export default function AdminBridgePage() {
   const router = useRouter();
   const [adminStatus, setAdminStatus] = useState<'checking' | 'online' | 'offline'>('checking');
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
+  const [isAccessDenied, setIsAccessDenied] = useState(false);
 
   useEffect(() => {
-    const token = getStoredToken();
-    if (!token) {
-      clearStoredSession();
-      router.replace('/login');
-      return;
-    }
+    let active = true;
 
-    api
-      .get('/api/auth/me')
-      .then((data) => {
-        if (!data?.user) {
-          clearStoredSession();
-          router.replace('/login');
-        } else {
-          setIsCheckingAuth(false);
-        }
-      })
-      .catch(() => {
+    ensureTerminalSession().then((token) => {
+      if (!active) return;
+      if (!token) {
         clearStoredSession();
         router.replace('/login');
-      });
+        return;
+      }
+
+      api
+        .get('/api/auth/me')
+        .then((data) => {
+          if (!active) return;
+          if (!data?.user) {
+            clearStoredSession();
+            router.replace('/login');
+          } else if (data.user.role !== 'admin') {
+            setIsAccessDenied(true);
+            setIsCheckingAuth(false);
+          } else {
+            setIsCheckingAuth(false);
+          }
+        })
+        .catch(() => {
+          if (!active) return;
+          clearStoredSession();
+          router.replace('/login');
+        });
+    });
+
+    return () => {
+      active = false;
+    };
   }, [router]);
 
   useEffect(() => {
-    fetch('http://localhost:3005/health')
+    if (isCheckingAuth || isAccessDenied) return;
+    fetch(`${ADMIN_PORTAL_URL}/health`)
       .then((res) => {
         if (res.ok) setAdminStatus('online');
         else setAdminStatus('offline');
       })
       .catch(() => setAdminStatus('offline'));
-  }, []);
+  }, [isCheckingAuth, isAccessDenied]);
 
   if (isCheckingAuth) {
     return (
@@ -67,6 +84,35 @@ export default function AdminBridgePage() {
           </div>
         </div>
       </div>
+    );
+  }
+
+  if (isAccessDenied) {
+    return (
+      <main className="min-h-screen bg-surface-container-low flex flex-col items-center justify-center p-6 antialiased text-on-surface">
+        <div className="max-w-md w-full bg-surface-container-lowest rounded-xl border border-rose-200 shadow-lg p-8 text-center space-y-4">
+          <div className="w-14 h-14 rounded-full bg-rose-50 border border-rose-200 flex items-center justify-center mx-auto text-rose-700">
+            <ShieldCheck className="w-7 h-7" />
+          </div>
+          <div className="space-y-1.5">
+            <span className="inline-block px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[11px] font-bold uppercase tracking-wide">
+              403 Forbidden • Role Restricted
+            </span>
+            <h1 className="text-xl font-bold text-on-surface">District Health Admin Access Required</h1>
+            <p className="text-xs text-on-surface-variant leading-relaxed">
+              This governance gateway is restricted to authenticated District Health Authority administrators. Clinic staff accounts can continue operations on the Rapid Desk.
+            </p>
+          </div>
+          <div className="pt-2 flex flex-col sm:flex-row gap-2.5 justify-center">
+            <button
+              onClick={() => router.replace('/rapid-desk')}
+              className="px-5 py-2.5 rounded-lg bg-primary-container hover:bg-primary text-white text-xs font-bold transition-colors"
+            >
+              Return to Clinic Rapid Desk
+            </button>
+          </div>
+        </div>
+      </main>
     );
   }
 
@@ -147,7 +193,7 @@ export default function AdminBridgePage() {
           {/* Primary Action to Open Admin Portal */}
           <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-4">
             <a
-              href="http://localhost:3005"
+              href={ADMIN_PORTAL_URL}
               target="_blank"
               rel="noreferrer"
               className="w-full sm:w-auto h-12 px-8 rounded-lg bg-primary-container text-white text-sm font-bold flex items-center justify-center gap-2 hover:bg-primary transition-all shadow-md active:scale-[0.99]"
@@ -164,33 +210,19 @@ export default function AdminBridgePage() {
             </button>
           </div>
 
-          {/* Admin Evaluation Credentials Card */}
-          <div className="p-4 rounded-lg bg-primary/5 border border-primary/20 max-w-md mx-auto text-left space-y-2">
+          {/* RBAC Notice */}
+          <div className="p-4 rounded-lg bg-primary/5 border border-primary/20 max-w-md mx-auto text-left space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold uppercase tracking-wider text-primary flex items-center gap-1.5">
                 <ShieldCheck className="w-3.5 h-3.5" />
-                Health Authority Sign-In Credentials
+                Health Authority Access Verified
               </span>
               <span className="text-[10px] font-semibold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
                 RBAC Protected
               </span>
             </div>
-            <div className="text-xs font-mono bg-white p-2.5 rounded border border-slate-200 space-y-1">
-              <div className="flex justify-between">
-                <span className="text-slate-500">Official Email:</span>
-                <span className="font-bold text-slate-800">admin@meditory.gov.in</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Password:</span>
-                <span className="font-bold text-slate-800">Password@123</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Role:</span>
-                <span className="font-bold text-primary">admin (District Health Authority)</span>
-              </div>
-            </div>
-            <p className="text-[11px] text-slate-500">
-              Only users with the <code className="text-primary font-bold">admin</code> role can access the portal and authorize clinic licenses.
+            <p className="text-[11px] text-slate-600">
+              Your session is verified with <code className="text-primary font-bold">admin</code> privileges. Sign in on the dedicated District Admin Portal to approve or reject clinic applications.
             </p>
           </div>
 

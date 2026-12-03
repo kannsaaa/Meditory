@@ -1,3 +1,5 @@
+import { clearAllOfflineStores } from './indexeddb';
+
 /**
  * Universal Authenticated API Client for Meditory Web
  * Ensures HttpOnly cookies (credentials: 'include') and Bearer header fallback are always sent.
@@ -31,23 +33,52 @@ export function getStoredToken(): string | null {
   return null;
 }
 
-export function setStoredSession(token: string, user?: any, facility?: any) {
+export function setStoredSession(
+  token: string,
+  user?: any,
+  facility?: any,
+  rememberTerminal: boolean = true
+) {
   if (typeof window === 'undefined') return;
   try {
-    if (token && token !== 'emergency_override_token') {
+    let prevFacilityId: string | null = null;
+    try {
+      const prevFacRaw = sessionStorage.getItem('meditory_facility') || localStorage.getItem('meditory_facility');
+      if (prevFacRaw) prevFacilityId = JSON.parse(prevFacRaw)?.id || null;
+    } catch {}
+
+    if (facility?.id && prevFacilityId && facility.id !== prevFacilityId) {
+      clearAllOfflineStores().catch(() => {});
+    }
+
+    if (token) {
       sessionStorage.setItem('meditory_token', token);
-      localStorage.setItem('meditory_token', token);
-      document.cookie = `meditory_session=${encodeURIComponent(token)}; path=/; max-age=86400; SameSite=Lax`;
+      sessionStorage.setItem('meditory_remember', rememberTerminal ? 'true' : 'false');
+      if (rememberTerminal) {
+        localStorage.setItem('meditory_token', token);
+        localStorage.setItem('meditory_remember', 'true');
+        document.cookie = `meditory_session=${encodeURIComponent(token)}; path=/; max-age=43200; SameSite=Lax`;
+      } else {
+        localStorage.removeItem('meditory_token');
+        localStorage.removeItem('meditory_user');
+        localStorage.removeItem('meditory_facility');
+        localStorage.removeItem('meditory_remember');
+        document.cookie = `meditory_session=${encodeURIComponent(token)}; path=/; SameSite=Lax`;
+      }
     }
     if (user) {
       const uStr = JSON.stringify(user);
       sessionStorage.setItem('meditory_user', uStr);
-      localStorage.setItem('meditory_user', uStr);
+      if (rememberTerminal) {
+        localStorage.setItem('meditory_user', uStr);
+      }
     }
     if (facility) {
       const fStr = JSON.stringify(facility);
       sessionStorage.setItem('meditory_facility', fStr);
-      localStorage.setItem('meditory_facility', fStr);
+      if (rememberTerminal) {
+        localStorage.setItem('meditory_facility', fStr);
+      }
     }
   } catch (e) {
     console.warn('[ApiClient] Failed to persist session to browser storage:', e);
@@ -60,10 +91,13 @@ export function clearStoredSession() {
     sessionStorage.removeItem('meditory_token');
     sessionStorage.removeItem('meditory_user');
     sessionStorage.removeItem('meditory_facility');
+    sessionStorage.removeItem('meditory_remember');
     localStorage.removeItem('meditory_token');
     localStorage.removeItem('meditory_user');
     localStorage.removeItem('meditory_facility');
+    localStorage.removeItem('meditory_remember');
     document.cookie = 'meditory_session=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
+    clearAllOfflineStores().catch(() => {});
   } catch {
     // ignore
   }
@@ -72,7 +106,8 @@ export function clearStoredSession() {
 let sessionRestorationPromise: Promise<string | null> | null = null;
 
 /**
- * Automatically checks and refreshes an authenticated session for the terminal.
+ * Automatically checks and refreshes an authenticated session for the terminal
+ * using stored JWTs or the HttpOnly meditory_session cookie via GET /api/auth/me.
  */
 export async function ensureTerminalSession(): Promise<string | null> {
   if (typeof window === 'undefined') return null;
@@ -82,22 +117,37 @@ export async function ensureTerminalSession(): Promise<string | null> {
     return existing;
   }
 
-  // Prevent multiple concurrent login requests
+  // Prevent multiple concurrent session checks
   if (sessionRestorationPromise) {
     return sessionRestorationPromise;
   }
 
   sessionRestorationPromise = (async () => {
     try {
-      // Try restoring from /api/auth/me using HttpOnly session cookie
+      // Restore session from /api/auth/me using HttpOnly session cookie
       const meRes = await fetch('/api/auth/me', {
         method: 'GET',
         credentials: 'include',
       });
       if (meRes.ok) {
         const data = await meRes.json().catch(() => ({}));
-        if (data.session && data.session.userId) {
-          // Cookie is valid
+        if (data?.user?.id) {
+          try {
+            const uStr = JSON.stringify(data.user);
+            sessionStorage.setItem('meditory_user', uStr);
+            if (localStorage.getItem('meditory_remember') === 'true') {
+              localStorage.setItem('meditory_user', uStr);
+            }
+            if (data.facility) {
+              const fStr = JSON.stringify(data.facility);
+              sessionStorage.setItem('meditory_facility', fStr);
+              if (localStorage.getItem('meditory_remember') === 'true') {
+                localStorage.setItem('meditory_facility', fStr);
+              }
+            }
+          } catch {
+            // ignore storage errors
+          }
           return getStoredToken() || 'cookie_session_active';
         }
       }
@@ -133,7 +183,7 @@ export async function apiRequest<T = any>(
     ...((options.headers as Record<string, string>) || {}),
   };
 
-  if (token && !headers['Authorization']) {
+  if (token && token !== 'cookie_session_active' && !headers['Authorization']) {
     headers['Authorization'] = `Bearer ${token}`;
   }
 
@@ -147,7 +197,11 @@ export async function apiRequest<T = any>(
   if (res.status === 401 && !isAuthRoute) {
     const refreshedToken = await ensureTerminalSession();
     if (refreshedToken && refreshedToken !== token) {
-      headers['Authorization'] = `Bearer ${refreshedToken}`;
+      if (refreshedToken !== 'cookie_session_active') {
+        headers['Authorization'] = `Bearer ${refreshedToken}`;
+      } else {
+        delete headers['Authorization'];
+      }
       const retryRes = await fetch(path, {
         ...options,
         credentials: 'include',

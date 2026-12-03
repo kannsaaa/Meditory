@@ -82,8 +82,9 @@ export interface InventoryItem {
  * Immutable Audit Trail Entry
  */
 export interface AuditLogEntry {
+  id?: string;
   facilityId: string;
-  timestamp: string;       // ISO string used as Sort Key (SK: AUDIT#<timestamp>)
+  timestamp: string;       // ISO string used as Sort Key
   action: AuditAction;     // DISPENSE | RESTOCK | ADJUSTMENT
   delta: number;           // e.g. -1 for dispense, +10 for restock
   previousQuantity: number;
@@ -96,6 +97,8 @@ export interface AuditLogEntry {
   patientName?: string;    // Specific Patient Name if recorded
   notes?: string;          // Clinical or prescription reference notes
   batchNumber?: string;    // Lot / Batch reference
+  previousHash?: string;   // SHA-256 digest of preceding chronological entry
+  sha256Hash?: string;     // SHA-256 integrity digest of this audit record
 }
 
 /**

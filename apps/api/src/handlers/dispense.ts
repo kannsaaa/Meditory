@@ -8,13 +8,13 @@ import {
   DispenseResponse,
   StockStatus,
 } from '@meditory/shared';
-import { docClient } from '../shared/ddb.js';
+import { docClient, nextUniqueAuditTimestamp, getLatestAuditHash, signAuditEntry } from '../shared/ddb.js';
 import { getAuthenticatedSession, enforceClinicScope } from '../authorizer/index.js';
 import { successResponse, badRequest, unauthorized, forbidden, notFound } from '../shared/response.js';
 
 function computeStockStatus(quantity: number, threshold: number): StockStatus {
   if (quantity <= 0) return STOCK_STATUS.OUT_OF_STOCK;
-  if (quantity < threshold) return STOCK_STATUS.LOW_STOCK;
+  if (quantity <= threshold) return STOCK_STATUS.LOW_STOCK;
   return STOCK_STATUS.IN_STOCK;
 }
 
@@ -88,6 +88,7 @@ export async function dispenseHandler(event: APIGatewayProxyEventV2) {
   const newQuantity = previousQuantity - dispenseQty;
   const newStatus = computeStockStatus(newQuantity, currentItem.threshold);
   const now = new Date().toISOString();
+  const auditTimestamp = nextUniqueAuditTimestamp();
 
   const rawDispensedTo = body.dispensedTo?.trim() || body.patientName?.trim();
   if (
@@ -107,23 +108,27 @@ export async function dispenseHandler(event: APIGatewayProxyEventV2) {
   const patientName = body.patientName?.trim() || undefined;
   const notes = body.notes?.trim() || undefined;
 
-  // 2. Prepare immutable audit log record
-  const auditEntry = {
-    facilityId,
-    timestamp: now,
-    action: AUDIT_ACTION.DISPENSE,
-    delta: -dispenseQty,
-    previousQuantity,
-    newQuantity,
-    drugId,
-    drugName: currentItem.drugName,
-    workerId: session.userId,
-    workerName: session.name,
-    dispensedTo,
-    patientName,
-    notes,
-    batchNumber: currentItem.batchNumber || undefined,
-  };
+  // 2. Prepare immutable SHA-256 signed audit log record
+  const previousHash = await getLatestAuditHash(facilityId);
+  const auditEntry = signAuditEntry(
+    {
+      facilityId,
+      timestamp: auditTimestamp,
+      action: AUDIT_ACTION.DISPENSE,
+      delta: -dispenseQty,
+      previousQuantity,
+      newQuantity,
+      drugId,
+      drugName: currentItem.drugName,
+      workerId: session.userId,
+      workerName: session.name,
+      dispensedTo,
+      patientName,
+      notes,
+      batchNumber: currentItem.batchNumber || undefined,
+    },
+    previousHash
+  );
 
   // 3. Atomic DynamoDB Transaction (Inventory Conditional Decrement + Audit Log Insertion)
   try {
@@ -167,7 +172,7 @@ export async function dispenseHandler(event: APIGatewayProxyEventV2) {
   }
 
   // 4. Observability: Emit CloudWatch Embedded Metric Format (EMF) log
-  const isAlarmTriggered = currentItem.isCritical && newQuantity < currentItem.threshold;
+  const isAlarmTriggered = currentItem.isCritical && newQuantity <= currentItem.threshold;
   console.log(
     JSON.stringify({
       _aws: {

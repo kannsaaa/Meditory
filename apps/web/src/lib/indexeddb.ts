@@ -3,7 +3,7 @@
  */
 
 const DB_NAME = 'Meditory_Offline_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 export const STORES = {
   INVENTORY: 'inventory_cache',
@@ -26,10 +26,12 @@ export function getDB(): Promise<IDBDatabase> {
     request.onupgradeneeded = (event) => {
       const db = (event.target as IDBOpenDBRequest).result;
 
-      // 1. Shelf inventory cache (keyPath: drugId)
-      if (!db.objectStoreNames.contains(STORES.INVENTORY)) {
-        db.createObjectStore(STORES.INVENTORY, { keyPath: 'drugId' });
+      // 1. Shelf inventory cache scoped by [facilityId, drugId]
+      if (db.objectStoreNames.contains(STORES.INVENTORY)) {
+        db.deleteObjectStore(STORES.INVENTORY);
       }
+      const invStore = db.createObjectStore(STORES.INVENTORY, { keyPath: ['facilityId', 'drugId'] });
+      invStore.createIndex('facilityId', 'facilityId', { unique: false });
 
       // 2. Offline queued actions (keyPath: clientActionId)
       if (!db.objectStoreNames.contains(STORES.OFFLINE_QUEUE)) {
@@ -99,6 +101,22 @@ export async function deleteRecord(storeName: string, key: IDBValidKey): Promise
   });
 }
 
+export async function getRecordsByIndex<T>(
+  storeName: string,
+  indexName: string,
+  query: IDBValidKey
+): Promise<T[]> {
+  const db = await getDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const store = tx.objectStore(storeName);
+    const index = store.index(indexName);
+    const req = index.getAll(query);
+    req.onsuccess = () => resolve((req.result as T[]) || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
 export async function clearRecords(storeName: string): Promise<void> {
   const db = await getDB();
   return new Promise((resolve, reject) => {
@@ -108,4 +126,18 @@ export async function clearRecords(storeName: string): Promise<void> {
     req.onsuccess = () => resolve();
     req.onerror = () => reject(req.error);
   });
+}
+
+/**
+ * Clears cached clinic inventory, offline action queue, and directory cache on logout or clinic switch.
+ */
+export async function clearAllOfflineStores(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  try {
+    await clearRecords(STORES.INVENTORY);
+    await clearRecords(STORES.OFFLINE_QUEUE);
+    await deleteRecord(STORES.METADATA, 'nearby_clinics_cache');
+  } catch {
+    // ignore cleanup failures
+  }
 }

@@ -21,6 +21,7 @@ import {
   MapPin,
   Plus,
 } from 'lucide-react';
+import { CANONICAL_DRUG_CATALOG } from '@meditory/shared';
 import { api } from '@/lib/api-client';
 
 export interface RequisitionItem {
@@ -718,16 +719,12 @@ export default function TransferRequisitionsDesk({
                   <span>Required Medicine</span>
                 </label>
 
-                {/* Quick Select Chips for Essential Life-Saving Drugs */}
+                {/* Quick Select Chips for Canonical Essential & Emergency Drugs */}
                 <div className="flex flex-wrap gap-1.5">
-                  {[
-                    { id: 'DRUG-ASV-01', name: 'Anti-Snake Venom (ASV) Polyvalent' },
-                    { id: 'DRUG-ARV-02', name: 'Anti-Rabies Vaccine (ARV)' },
-                    { id: 'DRUG-ADR-03', name: 'Adrenaline 1:1000' },
-                    { id: 'DRUG-PCM-04', name: 'Paracetamol 500mg Tablets' },
-                    { id: 'DRUG-AMX-05', name: 'Amoxicillin 500mg Capsules' },
-                    { id: 'DRUG-ORS-06', name: 'Oral Rehydration Salts (ORS)' },
-                  ].map((drug) => (
+                  {CANONICAL_DRUG_CATALOG.map((d) => ({
+                    id: d.id,
+                    name: `${d.commonNames[0]} (${d.form})`,
+                  })).map((drug) => (
                     <button
                       key={drug.id}
                       type="button"

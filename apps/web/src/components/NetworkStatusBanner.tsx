@@ -71,7 +71,15 @@ export default function NetworkStatusBanner({ onSyncComplete }: { onSyncComplete
     try {
       setIsSyncing(true);
       const res = await syncPendingActions();
-      showToast(`Successfully synchronized ${res.syncedCount} queued actions with backend!`);
+      const remaining = await getQueuedActions();
+      setQueuedActions(remaining);
+      if (res.errors.length > 0) {
+        showToast(
+          `⚠️ Synced ${res.syncedCount}/${res.totalQueued} actions; ${res.errors.length} failed (${res.errors[0]})`
+        );
+      } else {
+        showToast(`Successfully synchronized ${res.syncedCount} queued actions with backend!`);
+      }
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('meditory:inventory-synced'));
       }
@@ -211,7 +219,9 @@ export default function NetworkStatusBanner({ onSyncComplete }: { onSyncComplete
                   {queuedActions.map((action) => (
                     <div
                       key={action.clientActionId}
-                      className="p-3 bg-white rounded-lg border border-slate-200 shadow-2xs space-y-1"
+                      className={`p-3 rounded-lg border shadow-2xs space-y-1 ${
+                        action.lastError ? 'bg-rose-50/60 border-rose-300' : 'bg-white border-slate-200'
+                      }`}
                     >
                       <div className="flex items-center justify-between">
                         <span
@@ -237,6 +247,11 @@ export default function NetworkStatusBanner({ onSyncComplete }: { onSyncComplete
                       </p>
                       {action.dispensedTo && (
                         <p className="text-[11px] text-slate-500">Recipient: {action.dispensedTo}</p>
+                      )}
+                      {action.lastError && (
+                        <p className="text-[11px] text-rose-700 font-semibold bg-rose-100/70 px-2 py-1 rounded border border-rose-200">
+                          Retry required ({action.retryCount || 1}x): {action.lastError}
+                        </p>
                       )}
                       <p className="text-[10px] font-mono text-slate-400 truncate">
                         ID: {action.clientActionId}

@@ -1,3 +1,5 @@
+import type { MasterDrug } from './types';
+
 /**
  * DynamoDB Table Names
  */
@@ -86,4 +88,70 @@ export const REQUISITION_URGENCY = {
 } as const;
 
 export type RequisitionUrgency = (typeof REQUISITION_URGENCY)[keyof typeof REQUISITION_URGENCY];
+
+/**
+ * Canonical Master Drug Catalog (Single Source of Truth across API, Seed & Web)
+ */
+export const CANONICAL_DRUG_CATALOG: MasterDrug[] = [
+  {
+    id: 'DRUG-ASV-01',
+    genericName: 'Polyvalent Anti-Snake Venom Serum',
+    commonNames: ['Anti-Snake Venom', 'ASV', 'Snakebite injection'],
+    category: 'Antidotes & Antivenoms',
+    form: '10ml Injection Vial',
+    tier: DRUG_TIER.EMERGENCY,
+    isCritical: true,
+    defaultThreshold: 5,
+  },
+  {
+    id: 'DRUG-ARV-02',
+    genericName: 'Anti-Rabies Vaccine (Purified Chick Embryo)',
+    commonNames: ['Anti-Rabies Vaccine', 'ARV', 'Dog bite vaccine'],
+    category: 'Vaccines & Immunoglobulins',
+    form: '1ml Injection Vial',
+    tier: DRUG_TIER.EMERGENCY,
+    isCritical: true,
+    defaultThreshold: 10,
+  },
+  {
+    id: 'DRUG-ORS-03',
+    genericName: 'Oral Rehydration Salts (WHO Formula)',
+    commonNames: ['ORS', 'Electral'],
+    category: 'Electrolytes & Fluids',
+    form: '20.5g Powder Packet',
+    tier: DRUG_TIER.ESSENTIAL,
+    isCritical: false,
+    defaultThreshold: 50,
+  },
+  {
+    id: 'DRUG-PCM-04',
+    genericName: 'Paracetamol Tablets',
+    commonNames: ['Paracetamol', 'PCM', 'Crocin'],
+    category: 'Analgesics & Antipyretics',
+    form: '500mg Tablet',
+    tier: DRUG_TIER.ESSENTIAL,
+    isCritical: false,
+    defaultThreshold: 100,
+  },
+  {
+    id: 'DRUG-ADR-05',
+    genericName: 'Adrenaline Injection (1:1000)',
+    commonNames: ['Adrenaline', 'Epinephrine'],
+    category: 'Cardiovascular & Anaphylaxis',
+    form: '1mg/ml Ampoule',
+    tier: DRUG_TIER.EMERGENCY,
+    isCritical: true,
+    defaultThreshold: 5,
+  },
+  {
+    id: 'DRUG-AMX-06',
+    genericName: 'Amoxicillin Capsules',
+    commonNames: ['Amoxicillin', 'Mox'],
+    category: 'Antimicrobials',
+    form: '500mg Capsule',
+    tier: DRUG_TIER.ESSENTIAL,
+    isCritical: false,
+    defaultThreshold: 50,
+  },
+];
 

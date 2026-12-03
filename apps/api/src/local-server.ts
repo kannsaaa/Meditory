@@ -1,3 +1,7 @@
+import { isLocal, localEndpoint, ensureTablesExist, loadEnv } from './shared/ddb.js';
+
+loadEnv();
+
 import http from 'http';
 import { URL } from 'url';
 import { APIGatewayProxyEventV2 } from 'aws-lambda';
@@ -6,7 +10,7 @@ import { inventoryHandler } from './handlers/inventory.js';
 import { dispenseHandler } from './handlers/dispense.js';
 import { restockHandler } from './handlers/restock.js';
 import { locatorHandler } from './handlers/locator.js';
-import { auditHandler } from './handlers/audit.js';
+import { auditHandler, verifyAuditChainHandler } from './handlers/audit.js';
 import { doctorsHandler } from './handlers/doctors.js';
 import {
   createRequisitionHandler,
@@ -22,7 +26,6 @@ import {
   approveRegistrationHandler,
   rejectRegistrationHandler,
 } from './handlers/registration.js';
-import { isLocal, localEndpoint, ensureTablesExist } from './shared/ddb.js';
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3001;
 
@@ -117,6 +120,8 @@ const server = http.createServer(async (req, res) => {
         response = await restockHandler(event);
       } else if (method === 'GET' && path === '/clinic/audit') {
         response = await auditHandler(event);
+      } else if (method === 'GET' && path === '/clinic/audit/verify') {
+        response = await verifyAuditChainHandler(event);
       } else if (method === 'GET' && path === '/network/stock-locator') {
         response = await locatorHandler(event);
       } else if (method === 'GET' && path === '/clinic/doctors') {
